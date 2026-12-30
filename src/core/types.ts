@@ -18,6 +18,26 @@ export type XboxButton =
 
 export type EngineMode = 'overlay-only' | 'aim-engine';
 
+export interface MoveBindings {
+  up: string;
+  down: string;
+  left: string;
+  right: string;
+}
+
+export interface AimTelemetry {
+  mode: EngineMode;
+  pointerLocked: boolean;
+  lockError: string | null;
+  mouseEventsPerSec: number;
+  rawDx: number;
+  rawDy: number;
+  stickX: number;
+  stickY: number;
+  gamepadInjected: boolean;
+  unadjustedBlocked: boolean;
+}
+
 /**
  * A HUD badge binds one Xbox button to a keyboard/mouse code.
  * x and y are viewport percentages in the 0..100 range.
@@ -39,6 +59,8 @@ export interface AimConfig {
   responseCurve: number;
   maxDelta: number;
   disableUnadjustedMovement: boolean;
+  smoothing?: number;
+  holdMs?: number;
 }
 
 export interface GameProfile {
@@ -49,6 +71,7 @@ export interface GameProfile {
   badges: KeyBadgeMapping[];
   hudVisible: boolean;
   hudOpacity: number;
+  moveBindings?: MoveBindings;
 }
 
 export interface StickOutput {
@@ -84,6 +107,8 @@ export const DEFAULT_AIM_CONFIG: AimConfig = {
   responseCurve: 1.25,
   maxDelta: 45,
   disableUnadjustedMovement: true,
+  smoothing: 0.25,
+  holdMs: 24,
 };
 
 export const HUD_HOST_ID = 'xcloud-aimhud-host';

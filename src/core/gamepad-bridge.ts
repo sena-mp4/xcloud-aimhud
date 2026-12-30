@@ -1,12 +1,14 @@
-import { computeStickVector } from './aim-math';
+import { createAimState, stepAimState, type AimState } from './aim-math';
 import { createDefaultProfile } from './profile-store';
 import {
   DEFAULT_AIM_CONFIG,
   HUD_HOST_ID,
   XBOX_BUTTONS,
   type AimConfig,
+  type AimTelemetry,
   type EngineMode,
   type KeyBadgeMapping,
+  type MoveBindings,
   type XboxButton,
 } from './types';
 
@@ -62,12 +64,33 @@ const MOUSE_BUTTON_CODES: Record<number, string> = {
   2: 'MouseRight',
 };
 
+const EMPTY_MOVE_BINDINGS: MoveBindings = {
+  up: '',
+  down: '',
+  left: '',
+  right: '',
+};
+
+function sanitizeBindingCode(value: unknown): string {
+  return typeof value === 'string' ? value.trim().slice(0, 64) : '';
+}
+
+function normalizeMoveBindings(raw: MoveBindings | undefined): MoveBindings {
+  return {
+    up: sanitizeBindingCode(raw?.up),
+    down: sanitizeBindingCode(raw?.down),
+    left: sanitizeBindingCode(raw?.left),
+    right: sanitizeBindingCode(raw?.right),
+  };
+}
+
 /**
  * Pure, DOM-free virtual Xbox controller state.
  *
- * WASD drives the left stick, bound keys/mouse buttons drive buttons[0..16],
- * and accumulated mouse deltas are converted to right-stick axes[2]/axes[3]
- * on each frame read, then cleared to avoid runaway camera spin.
+ * Configured movement bindings drive the left stick (empty codes never match),
+ * bound keys/mouse buttons drive buttons[0..16], and accumulated mouse deltas
+ * are converted to right-stick axes[2]/axes[3] through stepAimState using the
+ * real elapsed time between frame reads.
  */
 export class VirtualGamepadState {
   readonly buttons: boolean[] = new Array<boolean>(17).fill(false);
@@ -77,13 +100,18 @@ export class VirtualGamepadState {
   private mouseDy = 0;
   private config: AimConfig;
   private bindings: KeyBadgeMapping[];
+  private moveBindings: MoveBindings = { ...EMPTY_MOVE_BINDINGS };
+  private aimState: AimState = createAimState();
+  private lastReadMs: number | null = null;
 
   constructor(
     config: AimConfig = DEFAULT_AIM_CONFIG,
     bindings: KeyBadgeMapping[] = createDefaultProfile().badges,
+    moveBindings: MoveBindings = EMPTY_MOVE_BINDINGS,
   ) {
     this.config = config;
     this.bindings = bindings;
+    this.moveBindings = normalizeMoveBindings(moveBindings);
     this.recomputeButtons();
   }
 
@@ -94,6 +122,10 @@ export class VirtualGamepadState {
   setBindings(bindings: KeyBadgeMapping[]): void {
     this.bindings = bindings;
     this.recomputeButtons();
+  }
+
+  setMoveBindings(moveBindings: MoveBindings): void {
+    this.moveBindings = normalizeMoveBindings(moveBindings);
   }
 
   setKeyState(code: string, pressed: boolean): void {
@@ -119,12 +151,16 @@ export class VirtualGamepadState {
   clearMouseDelta(): void {
     this.mouseDx = 0;
     this.mouseDy = 0;
+    this.aimState = createAimState();
+    this.lastReadMs = null;
   }
 
   reset(): void {
     this.activeCodes.clear();
     this.mouseDx = 0;
     this.mouseDy = 0;
+    this.aimState = createAimState();
+    this.lastReadMs = null;
     this.buttons.fill(false);
   }
 
@@ -132,21 +168,32 @@ export class VirtualGamepadState {
     return this.buttons[XBOX_BUTTON_INDEX.LT] === true;
   }
 
-  readFrame(): VirtualGamepadFrame {
+  readFrame(nowMsValue: number = nowMs()): VirtualGamepadFrame {
+    const now = Number.isFinite(nowMsValue) ? nowMsValue : 0;
+    const dtMs =
+      this.lastReadMs === null ? 0 : Math.max(0, now - this.lastReadMs);
+    this.lastReadMs = now;
+
     const isAds = this.isAds;
-    const stick = computeStickVector(
+    const step = stepAimState(
+      this.aimState,
       this.mouseDx,
       this.mouseDy,
+      dtMs,
       this.config,
       isAds,
     );
+    this.aimState = step.state;
     this.mouseDx = 0;
     this.mouseDy = 0;
+    const stick = step.output;
 
-    const right = this.activeCodes.has('KeyD') ? 1 : 0;
-    const left = this.activeCodes.has('KeyA') ? 1 : 0;
-    const down = this.activeCodes.has('KeyS') ? 1 : 0;
-    const up = this.activeCodes.has('KeyW') ? 1 : 0;
+    const isPressed = (code: string): boolean =>
+      code !== '' && this.activeCodes.has(code);
+    const right = isPressed(this.moveBindings.right) ? 1 : 0;
+    const left = isPressed(this.moveBindings.left) ? 1 : 0;
+    const down = isPressed(this.moveBindings.down) ? 1 : 0;
+    const up = isPressed(this.moveBindings.up) ? 1 : 0;
     let axisX = right - left;
     let axisY = down - up;
     const leftMagnitude = Math.hypot(axisX, axisY);
@@ -165,7 +212,7 @@ export class VirtualGamepadState {
   private recomputeButtons(): void {
     const activeButtons = new Set<XboxButton>();
     for (const binding of this.bindings) {
-      if (this.activeCodes.has(binding.keyCode)) {
+      if (binding.keyCode !== '' && this.activeCodes.has(binding.keyCode)) {
         activeButtons.add(binding.button);
       }
     }
@@ -180,6 +227,7 @@ export interface GamepadBridgeCallbacks {
   getMode: () => EngineMode;
   getAimConfig: () => AimConfig;
   getBindings?: () => KeyBadgeMapping[];
+  getMoveBindings?: () => MoveBindings | undefined;
   onActiveKeysChange?: (keys: string[]) => void;
   onActiveButtonsChange?: (buttons: XboxButton[]) => void;
   onPointerLockChange?: (locked: boolean) => void;
@@ -194,12 +242,14 @@ export interface GamepadBridge {
   togglePointerLock(): Promise<boolean>;
   isPointerLocked(): boolean;
   getState(): VirtualGamepadState;
+  getTelemetry(): AimTelemetry;
   destroy(): void;
 }
 
 interface BridgeRegistration {
   mode: EngineMode;
   getDisableUnadjustedMovement(): boolean;
+  markUnadjustedBlocked(): void;
   buildGamepadList(real: (Gamepad | null)[]): (Gamepad | null)[];
 }
 
@@ -235,7 +285,13 @@ function patchedRequestPointerLock(
   if (!pointerLockOriginal) return undefined;
   const bridge = getLatestBridge();
   const disable = bridge ? bridge.getDisableUnadjustedMovement() : false;
+  const hadUnadjusted =
+    options !== undefined &&
+    Object.prototype.hasOwnProperty.call(options, 'unadjustedMovement');
   const sanitized = sanitizePointerLockOptions(options, disable);
+  if (bridge && disable && hadUnadjusted) {
+    bridge.markUnadjustedBlocked();
+  }
   return pointerLockOriginal.call(this, sanitized);
 }
 
@@ -438,12 +494,26 @@ export function createGamepadBridge(
   const defaultBindings = createDefaultProfile().badges;
   const getBindings = (): KeyBadgeMapping[] =>
     callbacks.getBindings?.() ?? defaultBindings;
-  const state = new VirtualGamepadState(callbacks.getAimConfig(), getBindings());
+  const getMoveBindings = (): MoveBindings =>
+    normalizeMoveBindings(callbacks.getMoveBindings?.());
+  const state = new VirtualGamepadState(
+    callbacks.getAimConfig(),
+    getBindings(),
+    getMoveBindings(),
+  );
   const activeKeys = new Set<string>();
   let lastKeysSignature: string | null = null;
   let lastButtonsSignature: string | null = null;
   let registeredMode: EngineMode | null = null;
   let destroyed = false;
+  let pointerLocked = false;
+  let lockError: string | null = null;
+  let rawDx = 0;
+  let rawDy = 0;
+  let stickX = 0;
+  let stickY = 0;
+  let unadjustedBlocked = false;
+  const mouseEventTimes: number[] = [];
 
   const virtualAxes: [number, number, number, number] = [0, 0, 0, 0];
   const virtualButtons = Array.from({ length: 17 }, () => ({
@@ -515,14 +585,41 @@ export function createGamepadBridge(
     emitHighlights();
   }
 
+  function recordMouseEvent(timestamp: number): void {
+    mouseEventTimes.push(timestamp);
+    while (
+      mouseEventTimes.length > 0 &&
+      timestamp - mouseEventTimes[0] > 1000
+    ) {
+      mouseEventTimes.shift();
+    }
+    if (mouseEventTimes.length > 512) {
+      mouseEventTimes.splice(0, mouseEventTimes.length - 512);
+    }
+  }
+
+  function countMouseEventsPerSec(): number {
+    const timestamp = nowMs();
+    while (
+      mouseEventTimes.length > 0 &&
+      timestamp - mouseEventTimes[0] > 1000
+    ) {
+      mouseEventTimes.shift();
+    }
+    return mouseEventTimes.length;
+  }
+
   function updateGamepadFrame(): Gamepad {
     state.setConfig(callbacks.getAimConfig());
     state.setBindings(getBindings());
+    state.setMoveBindings(getMoveBindings());
     const frame = state.readFrame();
     virtualAxes[0] = frame.axes[0];
     virtualAxes[1] = frame.axes[1];
     virtualAxes[2] = frame.axes[2];
     virtualAxes[3] = frame.axes[3];
+    stickX = frame.axes[2];
+    stickY = frame.axes[3];
     for (let index = 0; index < virtualButtons.length; index += 1) {
       const pressed = frame.buttons[index] === true;
       const button = virtualButtons[index];
@@ -576,12 +673,24 @@ export function createGamepadBridge(
         typeof (result as PromiseLike<void>).then === 'function'
       ) {
         return Promise.resolve(result as PromiseLike<void>).then(
-          () => true,
-          () => false,
+          () => {
+            pointerLocked = isPointerLocked();
+            lockError = null;
+            return true;
+          },
+          () => {
+            pointerLocked = false;
+            lockError =
+              'Pointer Lock request was rejected by the browser. Click the game view and press F7 to try again.';
+            return false;
+          },
         );
       }
       return Promise.resolve(true);
     } catch {
+      pointerLocked = false;
+      lockError =
+        'Pointer Lock request failed. Click the game view to focus it, then press F7 to try again.';
       return Promise.resolve(false);
     }
   }
@@ -600,7 +709,17 @@ export function createGamepadBridge(
     const mode = callbacks.getMode();
     const code = event.code;
     const bindings = getBindings();
-    const isBound = bindings.some((binding) => binding.keyCode === code);
+    const moveBindings = getMoveBindings();
+    const movementCodes = [
+      moveBindings.up,
+      moveBindings.down,
+      moveBindings.left,
+      moveBindings.right,
+    ].filter((bindCode) => bindCode !== '');
+    const isBound =
+      bindings.some(
+        (binding) => binding.keyCode !== '' && binding.keyCode === code,
+      ) || movementCodes.includes(code);
 
     if (
       mode === 'aim-engine' &&
@@ -616,6 +735,7 @@ export function createGamepadBridge(
     if (mode === 'aim-engine') {
       state.setConfig(callbacks.getAimConfig());
       state.setBindings(bindings);
+      state.setMoveBindings(moveBindings);
       state.setKeyState(code, true);
     }
     addActiveCode(code);
@@ -635,6 +755,7 @@ export function createGamepadBridge(
     if (callbacks.getMode() === 'aim-engine') {
       state.setConfig(callbacks.getAimConfig());
       state.setBindings(getBindings());
+      state.setMoveBindings(getMoveBindings());
       state.setMouseButton(event.button, true);
     }
     addActiveCode(code);
@@ -650,7 +771,10 @@ export function createGamepadBridge(
   function onMouseMove(event: MouseEvent): void {
     if (callbacks.getMode() !== 'aim-engine') return;
     if (!isPointerLocked() || isHudEvent(event)) return;
-    state.addMouseDelta(event.movementX, event.movementY);
+    rawDx = Number.isFinite(event.movementX) ? event.movementX : 0;
+    rawDy = Number.isFinite(event.movementY) ? event.movementY : 0;
+    recordMouseEvent(nowMs());
+    state.addMouseDelta(rawDx, rawDy);
   }
 
   function onContextMenu(event: MouseEvent): void {
@@ -669,20 +793,49 @@ export function createGamepadBridge(
   }
 
   function onPointerLockChange(): void {
-    const locked = isPointerLocked();
-    if (!locked) state.clearMouseDelta();
-    callbacks.onPointerLockChange?.(locked);
+    pointerLocked = isPointerLocked();
+    if (pointerLocked) {
+      lockError = null;
+    } else {
+      state.clearMouseDelta();
+      stickX = 0;
+      stickY = 0;
+    }
+    callbacks.onPointerLockChange?.(pointerLocked);
   }
 
   function onPointerLockError(): void {
+    pointerLocked = false;
+    lockError =
+      'Pointer Lock request failed. Click the game view to focus it, then press F7 to try again.';
     state.clearMouseDelta();
+    stickX = 0;
+    stickY = 0;
     callbacks.onPointerLockChange?.(false);
+  }
+
+  function getTelemetry(): AimTelemetry {
+    return {
+      mode: callbacks.getMode(),
+      pointerLocked,
+      lockError,
+      mouseEventsPerSec: countMouseEventsPerSec(),
+      rawDx,
+      rawDy,
+      stickX,
+      stickY,
+      gamepadInjected: registeredMode === 'aim-engine',
+      unadjustedBlocked,
+    };
   }
 
   const registration: BridgeRegistration = {
     mode: callbacks.getMode(),
     getDisableUnadjustedMovement: () =>
       callbacks.getAimConfig().disableUnadjustedMovement,
+    markUnadjustedBlocked: () => {
+      unadjustedBlocked = true;
+    },
     buildGamepadList,
   };
 
@@ -697,10 +850,15 @@ export function createGamepadBridge(
 
     state.setConfig(callbacks.getAimConfig());
     state.setBindings(getBindings());
+    state.setMoveBindings(getMoveBindings());
+    mouseEventTimes.length = 0;
+    rawDx = 0;
+    rawDy = 0;
 
     if (mode === 'aim-engine') {
       state.reset();
       for (const code of activeKeys) state.setKeyState(code, true);
+      pointerLocked = isPointerLocked();
       dispatchGamepadEvent('gamepadconnected');
     } else {
       if (previous === 'aim-engine') {
@@ -708,6 +866,10 @@ export function createGamepadBridge(
         dispatchGamepadEvent('gamepaddisconnected');
       }
       state.reset();
+      pointerLocked = false;
+      lockError = null;
+      stickX = 0;
+      stickY = 0;
     }
   }
 
@@ -715,12 +877,18 @@ export function createGamepadBridge(
     if (destroyed) return;
     state.setConfig(callbacks.getAimConfig());
     state.setBindings(getBindings());
+    state.setMoveBindings(getMoveBindings());
     emitHighlights(true);
   }
 
   function resetInput(): void {
     activeKeys.clear();
     state.reset();
+    mouseEventTimes.length = 0;
+    rawDx = 0;
+    rawDy = 0;
+    stickX = 0;
+    stickY = 0;
     emitHighlights(true);
   }
 
@@ -788,6 +956,7 @@ export function createGamepadBridge(
     togglePointerLock,
     isPointerLocked,
     getState: () => state,
+    getTelemetry,
     destroy,
   };
 }

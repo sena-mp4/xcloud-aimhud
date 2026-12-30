@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   STORAGE_KEY,
   createDefaultProfile,
+  createFpsWasdPreset,
   createMemoryStorage,
   deleteProfile,
   exportProfileJson,
@@ -20,7 +21,7 @@ import {
 } from '../src/core/types';
 
 describe('profile-store defaults', () => {
-  it('creates the FPS default profile', () => {
+  it('creates a blank default profile ready for user bindings', () => {
     const profile = createDefaultProfile();
     expect(profile.id).toBe('default-fps');
     expect(profile.name).toBe('FPS Default');
@@ -34,13 +35,48 @@ describe('profile-store defaults', () => {
       responseCurve: 1.25,
       maxDelta: 45,
       disableUnadjustedMovement: true,
+      holdMs: 24,
+      smoothing: 0.25,
     });
     expect(profile.hudVisible).toBe(true);
     expect(profile.hudOpacity).toBe(0.85);
+    expect(profile.moveBindings).toEqual({
+      up: '',
+      down: '',
+      left: '',
+      right: '',
+    });
     expect(profile.badges).toHaveLength(16);
 
     const byButton = new Map(profile.badges.map((badge) => [badge.button, badge]));
-    expect(byButton.get('A')?.keyCode).toBe('Space');
+    for (const button of XBOX_BUTTONS) {
+      expect(byButton.has(button)).toBe(true);
+    }
+    for (const badge of profile.badges) {
+      expect(badge.keyCode).toBe('');
+      expect(badge.label).toBe('---');
+      expect(badge.x).toBeGreaterThanOrEqual(0);
+      expect(badge.x).toBeLessThanOrEqual(100);
+      expect(badge.y).toBeGreaterThanOrEqual(0);
+      expect(badge.y).toBeLessThanOrEqual(100);
+    }
+  });
+
+  it('builds the optional FPS WASD preset with blank D-pad slots', () => {
+    const preset = createFpsWasdPreset();
+    expect(preset.moveBindings).toEqual({
+      up: 'KeyW',
+      down: 'KeyS',
+      left: 'KeyA',
+      right: 'KeyD',
+    });
+    expect(preset.aim.holdMs).toBe(24);
+    expect(preset.aim.smoothing).toBe(0.25);
+
+    const byButton = new Map(
+      preset.badges.map((badge) => [badge.button, badge]),
+    );
+    expect(byButton.get('A')).toMatchObject({ keyCode: 'Space', label: 'Space' });
     expect(byButton.get('B')?.keyCode).toBe('ControlLeft');
     expect(byButton.get('X')?.keyCode).toBe('KeyR');
     expect(byButton.get('Y')?.keyCode).toBe('KeyQ');
@@ -52,20 +88,12 @@ describe('profile-store defaults', () => {
     expect(byButton.get('Menu')?.keyCode).toBe('Escape');
     expect(byButton.get('RS')?.keyCode).toBe('KeyF');
     expect(byButton.get('LS')?.keyCode).toBe('KeyC');
-    expect(byButton.get('DpadUp')?.keyCode).toBe('ArrowUp');
-    expect(byButton.get('DpadDown')?.keyCode).toBe('ArrowDown');
-    expect(byButton.get('DpadLeft')?.keyCode).toBe('ArrowLeft');
-    expect(byButton.get('DpadRight')?.keyCode).toBe('ArrowRight');
 
-    for (const button of XBOX_BUTTONS) {
-      expect(byButton.has(button)).toBe(true);
-    }
-    for (const badge of profile.badges) {
-      expect(badge.x).toBeGreaterThanOrEqual(0);
-      expect(badge.x).toBeLessThanOrEqual(100);
-      expect(badge.y).toBeGreaterThanOrEqual(0);
-      expect(badge.y).toBeLessThanOrEqual(100);
-      expect(badge.label.length).toBeGreaterThan(0);
+    for (const button of ['DpadUp', 'DpadDown', 'DpadLeft', 'DpadRight'] as const) {
+      expect(byButton.get(button)).toMatchObject({
+        keyCode: '',
+        label: '---',
+      });
     }
   });
 });
@@ -107,6 +135,14 @@ describe('profile-store persistence and sanitization', () => {
             responseCurve: 0,
             maxDelta: -10,
             disableUnadjustedMovement: 'yes',
+            smoothing: 5,
+            holdMs: 999,
+          },
+          moveBindings: {
+            up: ' KeyI ',
+            down: 'KeyK',
+            left: 42,
+            right: '',
           },
           badges: [
             { button: 'A', keyCode: '', label: '', x: 150, y: -20 },
@@ -138,20 +174,83 @@ describe('profile-store persistence and sanitization', () => {
       responseCurve: 0.05,
       maxDelta: 1,
       disableUnadjustedMovement: true,
+      smoothing: 0.95,
+      holdMs: 120,
     });
     expect(profile.hudVisible).toBe(true);
     expect(profile.hudOpacity).toBe(1);
+    expect(profile.moveBindings).toEqual({
+      up: 'KeyI',
+      down: 'KeyK',
+      left: '',
+      right: '',
+    });
     expect(profile.badges).toHaveLength(16);
 
     const badgeA = profile.badges.find((badge) => badge.button === 'A');
     expect(badgeA).toMatchObject({
       button: 'A',
-      keyCode: 'Space',
-      label: 'Space',
+      keyCode: '',
+      label: '---',
       x: 100,
       y: 0,
     });
     expect(profile.badges.some((badge) => badge.keyCode === 'KeyZ')).toBe(false);
+  });
+
+  it('sanitizes legacy v0.1.0 profiles without moveBindings, smoothing, or holdMs', () => {
+    const memory = createMemoryStorage();
+    const legacy = {
+      version: 1,
+      activeProfileId: 'legacy',
+      profiles: [
+        {
+          id: 'legacy',
+          name: 'Old FPS',
+          mode: 'aim-engine',
+          aim: {
+            sensitivityX: 2,
+            sensitivityY: 1.5,
+            adsMultiplier: 0.6,
+            antiDeadzone: 0.12,
+            noiseGate: 0.4,
+            responseCurve: 1.25,
+            maxDelta: 45,
+            disableUnadjustedMovement: true,
+          },
+          badges: [
+            { button: 'A', keyCode: 'Space', label: 'Space', x: 88, y: 82 },
+            { button: 'DpadUp', keyCode: 'ArrowUp', label: 'Up', x: 18, y: 62 },
+          ],
+          hudVisible: true,
+          hudOpacity: 0.85,
+        },
+      ],
+    };
+    memory.setItem(STORAGE_KEY, JSON.stringify(legacy));
+
+    const loaded = loadStore(memory);
+    const profile = loaded.profiles[0];
+    expect(profile.aim.sensitivityX).toBe(2);
+    expect(profile.aim.sensitivityY).toBe(1.5);
+    expect(profile.aim.smoothing).toBe(0.25);
+    expect(profile.aim.holdMs).toBe(24);
+    expect(profile.moveBindings).toEqual({
+      up: '',
+      down: '',
+      left: '',
+      right: '',
+    });
+    expect(profile.badges).toHaveLength(16);
+    expect(
+      profile.badges.find((badge) => badge.button === 'A'),
+    ).toMatchObject({ keyCode: 'Space', label: 'Space', x: 88, y: 82 });
+    expect(
+      profile.badges.find((badge) => badge.button === 'DpadUp'),
+    ).toMatchObject({ keyCode: 'ArrowUp', label: 'Up', x: 18, y: 62 });
+    expect(
+      profile.badges.find((badge) => badge.button === 'DpadDown'),
+    ).toMatchObject({ keyCode: '', label: '---' });
   });
 
   it('supports CRUD and keeps the active profile valid', () => {
@@ -201,8 +300,15 @@ describe('profile-store JSON import/export', () => {
     const profile = createDefaultProfile('custom-id', 'Custom');
     profile.mode = 'aim-engine';
     profile.aim = { ...profile.aim, sensitivityX: 2.5, adsMultiplier: 0.4 };
+    profile.moveBindings = {
+      up: 'KeyI',
+      down: 'KeyK',
+      left: 'KeyJ',
+      right: 'KeyL',
+    };
     profile.badges[0] = {
       ...profile.badges[0],
+      keyCode: 'KeyZ',
       label: 'Jump',
       x: 42.5,
       y: 61.25,
@@ -234,6 +340,14 @@ describe('profile-store JSON import/export', () => {
     expect(profile.aim.sensitivityX).toBe(10);
     expect(profile.aim.antiDeadzone).toBe(0.9);
     expect(profile.aim.responseCurve).toBe(5);
+    expect(profile.aim.smoothing).toBe(0.25);
+    expect(profile.aim.holdMs).toBe(24);
+    expect(profile.moveBindings).toEqual({
+      up: '',
+      down: '',
+      left: '',
+      right: '',
+    });
     expect(profile.badges).toHaveLength(16);
     expect(profile.badges.find((badge) => badge.button === 'A')).toMatchObject({
       keyCode: 'KeyZ',

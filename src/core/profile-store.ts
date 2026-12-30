@@ -5,6 +5,7 @@ import {
   type EngineMode,
   type GameProfile,
   type KeyBadgeMapping,
+  type MoveBindings,
   type XboxButton,
 } from './types';
 
@@ -28,32 +29,65 @@ export const PROFILE_LIMITS = {
   noiseGate: { min: 0, max: 100 },
   responseCurve: { min: 0.05, max: 5 },
   maxDelta: { min: 1, max: 500 },
+  smoothing: { min: 0, max: 0.95 },
+  holdMs: { min: 0, max: 120 },
   hudOpacity: { min: 0, max: 1 },
 } as const;
 
+const DEFAULT_SMOOTHING = 0.25;
+const DEFAULT_HOLD_MS = 24;
+const EMPTY_MOVE_BINDINGS: MoveBindings = {
+  up: '',
+  down: '',
+  left: '',
+  right: '',
+};
+const EMPTY_BADGE_LABEL = '---';
+
 const DEFAULT_BADGE_LAYOUT: ReadonlyArray<{
   button: XboxButton;
-  keyCode: string;
   x: number;
   y: number;
 }> = [
-  { button: 'A', keyCode: 'Space', x: 88, y: 82 },
-  { button: 'B', keyCode: 'ControlLeft', x: 94, y: 72 },
-  { button: 'X', keyCode: 'KeyR', x: 82, y: 72 },
-  { button: 'Y', keyCode: 'KeyQ', x: 88, y: 62 },
-  { button: 'LB', keyCode: 'ShiftLeft', x: 7, y: 62 },
-  { button: 'RB', keyCode: 'KeyE', x: 72, y: 62 },
-  { button: 'LT', keyCode: 'MouseRight', x: 7, y: 72 },
-  { button: 'RT', keyCode: 'MouseLeft', x: 72, y: 72 },
-  { button: 'LS', keyCode: 'KeyC', x: 7, y: 82 },
-  { button: 'RS', keyCode: 'KeyF', x: 72, y: 82 },
-  { button: 'View', keyCode: 'Tab', x: 7, y: 91 },
-  { button: 'Menu', keyCode: 'Escape', x: 60, y: 91 },
-  { button: 'DpadUp', keyCode: 'ArrowUp', x: 18, y: 62 },
-  { button: 'DpadDown', keyCode: 'ArrowDown', x: 18, y: 82 },
-  { button: 'DpadLeft', keyCode: 'ArrowLeft', x: 14, y: 72 },
-  { button: 'DpadRight', keyCode: 'ArrowRight', x: 22, y: 72 },
+  { button: 'A', x: 88, y: 82 },
+  { button: 'B', x: 94, y: 72 },
+  { button: 'X', x: 82, y: 72 },
+  { button: 'Y', x: 88, y: 62 },
+  { button: 'LB', x: 7, y: 62 },
+  { button: 'RB', x: 72, y: 62 },
+  { button: 'LT', x: 7, y: 72 },
+  { button: 'RT', x: 72, y: 72 },
+  { button: 'LS', x: 7, y: 82 },
+  { button: 'RS', x: 72, y: 82 },
+  { button: 'View', x: 7, y: 91 },
+  { button: 'Menu', x: 60, y: 91 },
+  { button: 'DpadUp', x: 18, y: 62 },
+  { button: 'DpadDown', x: 18, y: 82 },
+  { button: 'DpadLeft', x: 14, y: 72 },
+  { button: 'DpadRight', x: 22, y: 72 },
 ];
+
+const FPS_ACTION_KEYS: Partial<Record<XboxButton, string>> = {
+  A: 'Space',
+  B: 'ControlLeft',
+  X: 'KeyR',
+  Y: 'KeyQ',
+  RB: 'KeyE',
+  LB: 'ShiftLeft',
+  LT: 'MouseRight',
+  RT: 'MouseLeft',
+  View: 'Tab',
+  Menu: 'Escape',
+  RS: 'KeyF',
+  LS: 'KeyC',
+};
+
+const FPS_WASD_MOVE_BINDINGS: MoveBindings = {
+  up: 'KeyW',
+  down: 'KeyS',
+  left: 'KeyA',
+  right: 'KeyD',
+};
 
 const KEY_LABELS: Record<string, string> = {
   Space: 'Space',
@@ -135,13 +169,25 @@ export function generateProfileId(): string {
 }
 
 export function getDefaultBadges(): KeyBadgeMapping[] {
-  return DEFAULT_BADGE_LAYOUT.map(({ button, keyCode, x, y }) => ({
+  return DEFAULT_BADGE_LAYOUT.map(({ button, x, y }) => ({
     button,
-    keyCode,
-    label: labelForKeyCode(keyCode),
+    keyCode: '',
+    label: EMPTY_BADGE_LABEL,
     x,
     y,
   }));
+}
+
+function getFpsWasdBadges(): KeyBadgeMapping[] {
+  return getDefaultBadges().map((badge) => {
+    const keyCode = FPS_ACTION_KEYS[badge.button];
+    if (!keyCode) return badge;
+    return {
+      ...badge,
+      keyCode,
+      label: labelForKeyCode(keyCode),
+    };
+  });
 }
 
 export function createDefaultProfile(
@@ -152,8 +198,33 @@ export function createDefaultProfile(
     id,
     name,
     mode: 'overlay-only',
-    aim: { ...DEFAULT_AIM_CONFIG },
+    aim: {
+      ...DEFAULT_AIM_CONFIG,
+      holdMs: DEFAULT_HOLD_MS,
+      smoothing: DEFAULT_SMOOTHING,
+    },
     badges: getDefaultBadges(),
+    moveBindings: { ...EMPTY_MOVE_BINDINGS },
+    hudVisible: true,
+    hudOpacity: 0.85,
+  };
+}
+
+export function createFpsWasdPreset(
+  id = 'fps-wasd',
+  name = 'FPS WASD',
+): GameProfile {
+  return {
+    id,
+    name,
+    mode: 'overlay-only',
+    aim: {
+      ...DEFAULT_AIM_CONFIG,
+      holdMs: DEFAULT_HOLD_MS,
+      smoothing: DEFAULT_SMOOTHING,
+    },
+    badges: getFpsWasdBadges(),
+    moveBindings: { ...FPS_WASD_MOVE_BINDINGS },
     hudVisible: true,
     hudOpacity: 0.85,
   };
@@ -203,6 +274,16 @@ export function sanitizeAimConfig(raw: unknown): AimConfig {
       typeof source.disableUnadjustedMovement === 'boolean'
         ? source.disableUnadjustedMovement
         : fallback.disableUnadjustedMovement,
+    smoothing: clamp(
+      finiteNumber(source.smoothing, fallback.smoothing ?? DEFAULT_SMOOTHING),
+      PROFILE_LIMITS.smoothing.min,
+      PROFILE_LIMITS.smoothing.max,
+    ),
+    holdMs: clamp(
+      finiteNumber(source.holdMs, fallback.holdMs ?? DEFAULT_HOLD_MS),
+      PROFILE_LIMITS.holdMs.min,
+      PROFILE_LIMITS.holdMs.max,
+    ),
   };
 }
 
@@ -230,10 +311,12 @@ function sanitizeBadges(raw: unknown): KeyBadgeMapping[] {
 
       const rawKeyCode =
         typeof item.keyCode === 'string' ? item.keyCode.trim().slice(0, 64) : '';
-      const keyCode = rawKeyCode || fallback.keyCode;
+      const keyCode = rawKeyCode;
       const rawLabel =
         typeof item.label === 'string' ? item.label.trim().slice(0, 40) : '';
-      const label = rawLabel || labelForKeyCode(keyCode);
+      const label = keyCode
+        ? rawLabel || labelForKeyCode(keyCode)
+        : EMPTY_BADGE_LABEL;
 
       byButton.set(typedButton, {
         button: typedButton,
@@ -259,8 +342,22 @@ function sanitizeBadges(raw: unknown): KeyBadgeMapping[] {
     const fallback = defaultsByButton.get(button);
     return fallback
       ? { ...fallback }
-      : { button, keyCode: '', label: button, x: 50, y: 50 };
+      : { button, keyCode: '', label: EMPTY_BADGE_LABEL, x: 50, y: 50 };
   });
+}
+
+function sanitizeBindingString(value: unknown): string {
+  return typeof value === 'string' ? value.trim().slice(0, 64) : '';
+}
+
+function sanitizeMoveBindings(raw: unknown): MoveBindings {
+  const source = isRecord(raw) ? raw : {};
+  return {
+    up: sanitizeBindingString(source.up),
+    down: sanitizeBindingString(source.down),
+    left: sanitizeBindingString(source.left),
+    right: sanitizeBindingString(source.right),
+  };
 }
 
 export function sanitizeProfile(
@@ -283,6 +380,7 @@ export function sanitizeProfile(
     mode,
     aim: sanitizeAimConfig(source.aim),
     badges: sanitizeBadges(source.badges),
+    moveBindings: sanitizeMoveBindings(source.moveBindings),
     hudVisible:
       typeof source.hudVisible === 'boolean'
         ? source.hudVisible

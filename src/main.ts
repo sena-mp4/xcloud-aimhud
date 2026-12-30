@@ -6,19 +6,24 @@ import {
   applyAimPreset as applyAimPresetToProfile,
   createDefaultProfile,
   createFpsWasdPreset,
+  deleteCustomAimPreset as removeCustomAimPreset,
   deleteProfile as removeProfileFromStore,
   exportProfileJson as serializeProfile,
+  findProfileByUrl,
   generateProfileId,
   getActiveProfile,
   getDefaultBadges,
   importProfileJson as parseProfileJson,
   loadStore,
+  renameCustomAimPreset as renameCustomAimPresetInStore,
+  renameProfile as renameProfileInStore,
+  saveCustomAimPreset as saveCustomAimPresetInStore,
   saveStore,
   setActiveProfile,
   upsertProfile,
   type ProfileStore,
 } from './core/profile-store';
-import type { AimPresetId, AimTelemetry, GameProfile } from './core/types';
+import type { AimTelemetry, GameProfile } from './core/types';
 import { HudOverlay } from './hud/overlay';
 import { SettingsPanel, type SettingsPanelHost } from './hud/settings-panel';
 
@@ -43,12 +48,41 @@ const TEXT_INPUT_TYPES = new Set([
   'week',
 ]);
 
+const LIVE_HUD_INTERVAL_MS = 33;
+
+function cloneProfileForCopy(profile: GameProfile): GameProfile {
+  return {
+    ...profile,
+    aim: { ...profile.aim },
+    badges: profile.badges.map((badge) => ({
+      ...badge,
+      ...(badge.modifiers ? { modifiers: [...badge.modifiers] } : {}),
+      ...(badge.extraBindings
+        ? {
+            extraBindings: badge.extraBindings.map((binding) => ({
+              ...binding,
+              ...(binding.modifiers
+                ? { modifiers: [...binding.modifiers] }
+                : {}),
+            })),
+          }
+        : {}),
+    })),
+    moveBindings: profile.moveBindings
+      ? { ...profile.moveBindings }
+      : undefined,
+    hudStyle: profile.hudStyle ? { ...profile.hudStyle } : undefined,
+  };
+}
+
 function boot(): void {
   let store: ProfileStore = loadStore();
   let activeProfile: GameProfile = getActiveProfile(store);
   let overlay: HudOverlay | null = null;
   let panel: SettingsPanel | null = null;
   let bridge: GamepadBridge | null = null;
+  let liveRafId: number | null = null;
+  let lastLiveUpdate = 0;
 
   function uniqueProfileName(base: string): string {
     const taken = new Set(store.profiles.map((profile) => profile.name));
@@ -63,6 +97,39 @@ function boot(): void {
     }
   }
 
+  function needsLiveHud(): boolean {
+    if (!activeProfile.hudVisible) return false;
+    const layoutMode = activeProfile.hudStyle?.layoutMode ?? 'bluestacks';
+    return layoutMode === 'corner-fighter' || layoutMode === 'xbox-svg';
+  }
+
+  function liveTick(now: number): void {
+    liveRafId = null;
+    if (!needsLiveHud() || !bridge) return;
+    if (now - lastLiveUpdate >= LIVE_HUD_INTERVAL_MS) {
+      lastLiveUpdate = now;
+      overlay?.updateLiveState(bridge.getLiveHudState());
+    }
+    if (typeof window.requestAnimationFrame === 'function') {
+      liveRafId = window.requestAnimationFrame(liveTick);
+    }
+  }
+
+  function syncLiveLoop(): void {
+    if (typeof window === 'undefined') return;
+    if (typeof window.requestAnimationFrame !== 'function') return;
+    if (needsLiveHud() && bridge) {
+      if (liveRafId === null) {
+        lastLiveUpdate = 0;
+        overlay?.updateLiveState(bridge.getLiveHudState());
+        liveRafId = window.requestAnimationFrame(liveTick);
+      }
+    } else if (liveRafId !== null) {
+      window.cancelAnimationFrame(liveRafId);
+      liveRafId = null;
+    }
+  }
+
   function commitStore(nextStore: ProfileStore): void {
     const previousMode = activeProfile.mode ?? 'overlay-only';
     store = saveStore(nextStore);
@@ -72,6 +139,7 @@ function boot(): void {
     overlay?.updateProfile(activeProfile);
     bridge?.syncMode();
     bridge?.refresh();
+    syncLiveLoop();
     panel?.refresh();
 
     if (previousMode !== nextMode) {
@@ -95,12 +163,30 @@ function boot(): void {
     updateProfile: (patch) => {
       const aim = patch.aim ? { ...patch.aim } : { ...activeProfile.aim };
       const badges = patch.badges
-        ? patch.badges.map((badge) => ({ ...badge }))
+        ? patch.badges.map((badge) => ({
+            ...badge,
+            ...(badge.modifiers ? { modifiers: [...badge.modifiers] } : {}),
+            ...(badge.extraBindings
+              ? {
+                  extraBindings: badge.extraBindings.map((binding) => ({
+                    ...binding,
+                    ...(binding.modifiers
+                      ? { modifiers: [...binding.modifiers] }
+                      : {}),
+                  })),
+                }
+              : {}),
+          }))
         : activeProfile.badges;
       const moveBindings = patch.moveBindings
         ? { ...patch.moveBindings }
         : activeProfile.moveBindings
           ? { ...activeProfile.moveBindings }
+          : undefined;
+      const hudStyle = patch.hudStyle
+        ? { ...(activeProfile.hudStyle ?? {}), ...patch.hudStyle }
+        : activeProfile.hudStyle
+          ? { ...activeProfile.hudStyle }
           : undefined;
       const nextProfile: GameProfile = {
         ...activeProfile,
@@ -108,6 +194,7 @@ function boot(): void {
         aim,
         badges,
         moveBindings,
+        hudStyle,
       };
       commitStore(upsertProfile(store, nextProfile));
     },
@@ -126,21 +213,20 @@ function boot(): void {
       commitStore(next);
     },
     duplicateProfile: () => {
+      const base = cloneProfileForCopy(activeProfile);
       const clone: GameProfile = {
-        ...activeProfile,
+        ...base,
         id: generateProfileId(),
         name: uniqueProfileName(`${activeProfile.name} Copy`),
-        aim: { ...activeProfile.aim },
-        badges: activeProfile.badges.map((badge) => ({ ...badge })),
-        moveBindings: activeProfile.moveBindings
-          ? { ...activeProfile.moveBindings }
-          : undefined,
       };
       const next = setActiveProfile(upsertProfile(store, clone), clone.id);
       commitStore(next);
     },
     deleteProfile: () => {
       commitStore(removeProfileFromStore(store, activeProfile.id));
+    },
+    renameProfile: (name) => {
+      commitStore(renameProfileInStore(store, activeProfile.id, name));
     },
     resetBadgePositions: () => {
       const defaults = new Map(
@@ -153,14 +239,19 @@ function boot(): void {
       host.updateProfile({ badges });
     },
     clearAllKeys: () => {
-      const badges = activeProfile.badges.map((badge) => ({
-        ...badge,
-        keyCode: '',
-        label: '---',
-      }));
+      const badges = activeProfile.badges.map((badge) => {
+        const {
+          modifiers: _modifiers,
+          toggle: _toggle,
+          extraBindings: _extraBindings,
+          ...rest
+        } = badge;
+        return { ...rest, keyCode: '', label: '---' };
+      });
       host.updateProfile({
         badges,
         moveBindings: { up: '', down: '', left: '', right: '' },
+        walkKeyCode: '',
       });
     },
     loadFpsPreset: () => {
@@ -172,9 +263,24 @@ function boot(): void {
           : { up: '', down: '', left: '', right: '' },
       });
     },
-    applyAimPreset: (presetId: AimPresetId) => {
-      const nextProfile = applyAimPresetToProfile(activeProfile, presetId);
+    applyAimPreset: (presetId) => {
+      const nextProfile = applyAimPresetToProfile(
+        activeProfile,
+        presetId,
+        store.customAimPresets ?? [],
+      );
       commitStore(upsertProfile(store, nextProfile));
+    },
+    saveCustomAimPreset: (name) => {
+      commitStore(
+        saveCustomAimPresetInStore(store, name, activeProfile.aim),
+      );
+    },
+    renameCustomAimPreset: (presetId, newName) => {
+      commitStore(renameCustomAimPresetInStore(store, presetId, newName));
+    },
+    deleteCustomAimPreset: (presetId) => {
+      commitStore(removeCustomAimPreset(store, presetId));
     },
     selectProfile: (profileId) => {
       commitStore(setActiveProfile(store, profileId));
@@ -246,7 +352,7 @@ function boot(): void {
 
   function onShortcutKeyDown(event: KeyboardEvent): void {
     if (event.repeat) return;
-    if (overlay?.isRebinding()) return;
+    if (overlay?.isRebinding() || panel?.isCapturing()) return;
     if (isTextEntryContext(event)) return;
 
     if (
@@ -271,7 +377,7 @@ function boot(): void {
       event.stopImmediatePropagation();
       if ((activeProfile.mode ?? 'overlay-only') !== 'aim-engine') {
         overlay?.showToast(
-          'Aim engine is off. Press F8 to turn off Better xCloud Mouse & Keyboard, choose Virtual Aim Engine in Settings (F10), then press F7.',
+          'Aim engine is off. Press F8 to turn off Better xCloud Mouse & Keyboard, choose aim-engine in Settings (F10), then press F7.',
         );
         return;
       }
@@ -298,7 +404,7 @@ function boot(): void {
       const editing = overlay.toggleEditMode();
       overlay.showToast(
         editing
-          ? 'Edit mode: drag badges to move · click a badge or L-Stick move slot to rebind · Esc cancels.'
+          ? 'Edit mode: drag badges to move · click any badge or tile to rebind (chords like Ctrl+1 supported, Backspace clears) · Esc cancels.'
           : 'Edit mode off.',
       );
       return;
@@ -320,6 +426,67 @@ function boot(): void {
     if (document.visibilityState === 'hidden') resetInput();
   }
 
+  function applyUrlAutoSwitch(showToast = true): boolean {
+    if (typeof window === 'undefined') return false;
+    const match = findProfileByUrl(store, window.location.href);
+    if (!match || match.id === store.activeProfileId) return false;
+    commitStore(setActiveProfile(store, match.id));
+    if (showToast) {
+      overlay?.showToast(`Profile auto-switched by URL: ${match.name}.`);
+    }
+    return true;
+  }
+
+  let lastUrl = window.location.href;
+  function checkUrlChange(): void {
+    const current = window.location.href;
+    if (current === lastUrl) return;
+    lastUrl = current;
+    applyUrlAutoSwitch();
+  }
+
+  function installUrlObserver(): void {
+    window.addEventListener('popstate', checkUrlChange);
+    window.addEventListener('hashchange', checkUrlChange);
+    try {
+      const history = window.history;
+      const originalPushState = history.pushState.bind(history);
+      const originalReplaceState = history.replaceState.bind(history);
+      history.pushState = function (
+        data: Parameters<History['pushState']>[0],
+        unused: string,
+        url?: string | URL | null,
+      ): void {
+        originalPushState(data, unused, url);
+        checkUrlChange();
+      };
+      history.replaceState = function (
+        data: Parameters<History['replaceState']>[0],
+        unused: string,
+        url?: string | URL | null,
+      ): void {
+        originalReplaceState(data, unused, url);
+        checkUrlChange();
+      };
+    } catch {
+      // History patching is best-effort; popstate/hashchange still work.
+    }
+    const navigation = (
+      window as unknown as {
+        navigation?: { addEventListener?: (type: string, listener: () => void) => void };
+      }
+    ).navigation;
+    if (navigation && typeof navigation.addEventListener === 'function') {
+      try {
+        navigation.addEventListener('navigate', () => {
+          window.setTimeout(checkUrlChange, 0);
+        });
+      } catch {
+        // Navigation API is optional.
+      }
+    }
+  }
+
   window.addEventListener('keydown', onShortcutKeyDown, true);
   window.addEventListener('blur', resetInput);
   document.addEventListener('visibilitychange', onVisibilityChange);
@@ -329,6 +496,8 @@ function boot(): void {
     getAimConfig: () => activeProfile.aim,
     getBindings: () => activeProfile.badges,
     getMoveBindings: () => activeProfile.moveBindings,
+    getWalkKeyCode: () => activeProfile.walkKeyCode,
+    getWalkSpeed: () => activeProfile.walkSpeed,
     onActiveKeysChange: (keys) => {
       overlay?.setActiveKeys(keys);
     },
@@ -337,6 +506,9 @@ function boot(): void {
     },
   });
 
+  installUrlObserver();
+  applyUrlAutoSwitch();
+  syncLiveLoop();
   void overlay.mount();
 }
 

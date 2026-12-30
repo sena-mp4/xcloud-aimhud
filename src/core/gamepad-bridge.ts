@@ -1,5 +1,11 @@
 import { createAimState, stepAimState, type AimState } from './aim-math';
-import { createDefaultProfile } from './profile-store';
+import {
+  DEFAULT_WALK_SPEED,
+  createDefaultProfile,
+  formatBindingLabel,
+  labelForKeyCode,
+  normalizeModifiers,
+} from './profile-store';
 import {
   DEFAULT_AIM_CONFIG,
   HUD_HOST_ID,
@@ -7,10 +13,16 @@ import {
   type AimConfig,
   type AimTelemetry,
   type EngineMode,
+  type InputBinding,
+  type InputHistoryEntry,
   type KeyBadgeMapping,
+  type LiveHudState,
+  type ModifierKey,
   type MoveBindings,
   type XboxButton,
 } from './types';
+
+export { formatBindingLabel };
 
 export const XBOX_BUTTON_INDEX: Record<XboxButton, number> = {
   A: 0,
@@ -33,6 +45,9 @@ export const XBOX_BUTTON_INDEX: Record<XboxButton, number> = {
 
 export const VIRTUAL_GAMEPAD_ID =
   'Xbox 360 Controller (XInput STANDARD GAMEPAD)';
+
+export const WHEEL_PULSE_MS = 70;
+const MAX_HISTORY_ENTRIES = 14;
 
 export interface PointerLockRequestOptions {
   unadjustedMovement?: boolean;
@@ -116,11 +131,20 @@ function detectAimEventSource(): AimEventSource {
     : 'mousemove';
 }
 
-const MOUSE_BUTTON_CODES: Record<number, string> = {
+export const MOUSE_BUTTON_CODES: Record<number, string> = {
   0: 'MouseLeft',
   1: 'MouseMiddle',
   2: 'MouseRight',
+  3: 'Mouse4',
+  4: 'Mouse5',
 };
+
+export function wheelCodeFromDelta(
+  deltaY: number,
+): 'WheelUp' | 'WheelDown' | null {
+  if (!Number.isFinite(deltaY) || deltaY === 0) return null;
+  return deltaY < 0 ? 'WheelUp' : 'WheelDown';
+}
 
 const EMPTY_MOVE_BINDINGS: MoveBindings = {
   up: '',
@@ -133,6 +157,12 @@ function sanitizeBindingCode(value: unknown): string {
   return typeof value === 'string' ? value.trim().slice(0, 64) : '';
 }
 
+function normalizeBindingCode(value: string): string {
+  if (value === 'MouseBack') return 'Mouse4';
+  if (value === 'MouseForward') return 'Mouse5';
+  return value;
+}
+
 function normalizeMoveBindings(raw: MoveBindings | undefined): MoveBindings {
   return {
     up: sanitizeBindingCode(raw?.up),
@@ -142,23 +172,140 @@ function normalizeMoveBindings(raw: MoveBindings | undefined): MoveBindings {
   };
 }
 
+function clamp(value: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, value));
+}
+
+function cleanSigned(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  const clamped = clamp(value, -1, 1);
+  return clamped === 0 ? 0 : clamped;
+}
+
+interface ResolvedBinding {
+  button: XboxButton;
+  bindingId: string;
+  keyCode: string;
+  label: string;
+  comboText: string;
+  modifiers: ModifierKey[];
+  toggle: boolean;
+  order: number;
+}
+
+interface HoldActivation {
+  button: XboxButton;
+  historyId: number;
+}
+
+interface LatchedPress {
+  targets: ResolvedBinding[];
+  holds: HoldActivation[];
+}
+
+function collectCandidates(
+  bindings: KeyBadgeMapping[],
+  adsToggle: boolean,
+): ResolvedBinding[] {
+  const candidates: ResolvedBinding[] = [];
+  bindings.forEach((badge, badgeIndex) => {
+    const primaryCode = normalizeBindingCode(
+      sanitizeBindingCode(badge.keyCode),
+    );
+    if (primaryCode) {
+      const modifiers = normalizeModifiers(badge.modifiers);
+      candidates.push({
+        button: badge.button,
+        bindingId: `${badge.button}:primary`,
+        keyCode: primaryCode,
+        label: labelForKeyCode(primaryCode),
+        comboText: formatBindingLabel({
+          keyCode: primaryCode,
+          label: badge.label,
+          modifiers,
+        }),
+        modifiers,
+        toggle: badge.toggle === true || (badge.button === 'LT' && adsToggle),
+        order: badgeIndex * 20,
+      });
+    }
+
+    const extras: InputBinding[] = Array.isArray(badge.extraBindings)
+      ? badge.extraBindings
+      : [];
+    extras.forEach((extra, extraIndex) => {
+      const code = normalizeBindingCode(sanitizeBindingCode(extra.keyCode));
+      if (!code) return;
+      const modifiers = normalizeModifiers(extra.modifiers);
+      candidates.push({
+        button: badge.button,
+        bindingId: `${badge.button}:extra:${extraIndex}`,
+        keyCode: code,
+        label: labelForKeyCode(code),
+        comboText: formatBindingLabel({
+          keyCode: code,
+          label: extra.label,
+          modifiers,
+        }),
+        modifiers,
+        toggle:
+          extra.toggle === true || (badge.button === 'LT' && adsToggle),
+        order: badgeIndex * 20 + 1 + extraIndex,
+      });
+    });
+  });
+  return candidates;
+}
+
+function bindingsSignature(bindings: KeyBadgeMapping[]): string {
+  const parts: string[] = [];
+  bindings.forEach((badge, badgeIndex) => {
+    const primaryCode = normalizeBindingCode(
+      sanitizeBindingCode(badge.keyCode),
+    );
+    if (primaryCode) {
+      const modifiers = normalizeModifiers(badge.modifiers);
+      parts.push(
+        `${badgeIndex}:${badge.button}:primary:${primaryCode}:${modifiers.join(',')}:${badge.toggle === true ? 1 : 0}:${formatBindingLabel({ keyCode: primaryCode, label: badge.label, modifiers })}`,
+      );
+    }
+    const extras: InputBinding[] = Array.isArray(badge.extraBindings)
+      ? badge.extraBindings
+      : [];
+    extras.forEach((extra, extraIndex) => {
+      const code = normalizeBindingCode(sanitizeBindingCode(extra.keyCode));
+      if (!code) return;
+      const modifiers = normalizeModifiers(extra.modifiers);
+      parts.push(
+        `${badgeIndex}:${badge.button}:extra:${extraIndex}:${code}:${modifiers.join(',')}:${extra.toggle === true ? 1 : 0}:${formatBindingLabel({ keyCode: code, label: extra.label, modifiers })}`,
+      );
+    });
+  });
+  return parts.join('|');
+}
+
 /**
  * Pure, DOM-free virtual Xbox controller state.
  *
  * Configured movement bindings drive the left stick (empty codes never match),
- * bound keys/mouse buttons drive buttons[0..16], and accumulated mouse deltas
- * are converted to right-stick axes[2]/axes[3] through stepAimState using the
- * real elapsed time between frame reads.
+ * bound keys/mouse buttons/wheel pulses drive buttons[0..15], and accumulated
+ * mouse deltas are converted to stick axes through stepAimState using the real
+ * elapsed time between frame reads. Modifier chords resolve by specificity
+ * (more modifiers first) and latch to the main key until it is released.
  */
 export class VirtualGamepadState {
   readonly buttons: boolean[] = new Array<boolean>(17).fill(false);
 
-  private readonly activeCodes = new Set<string>();
   private mouseDx = 0;
   private mouseDy = 0;
   private config: AimConfig;
   private bindings: KeyBadgeMapping[];
+  private bindingSig = '';
+  private candidates: ResolvedBinding[] = [];
+  private readonly candidateById = new Map<string, ResolvedBinding>();
   private moveBindings: MoveBindings = { ...EMPTY_MOVE_BINDINGS };
+  private walkKeyCode = '';
+  private walkSpeed = DEFAULT_WALK_SPEED;
   private aimState: AimState = createAimState();
   private lastReadMs: number | null = null;
   private lastStickXValue = 0;
@@ -168,6 +315,14 @@ export class VirtualGamepadState {
   private readonly stickPeakSamples: Array<{ time: number; value: number }> =
     [];
 
+  private readonly heldModifiers = new Set<ModifierKey>();
+  private readonly pressedCodes = new Map<string, LatchedPress>();
+  private readonly toggleStates = new Map<string, boolean>();
+  private readonly toggleHistoryIds = new Map<string, number>();
+  private readonly pulseTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private history: InputHistoryEntry[] = [];
+  private historyNextId = 1;
+
   constructor(
     config: AimConfig = DEFAULT_AIM_CONFIG,
     bindings: KeyBadgeMapping[] = createDefaultProfile().badges,
@@ -176,35 +331,106 @@ export class VirtualGamepadState {
     this.config = config;
     this.bindings = bindings;
     this.moveBindings = normalizeMoveBindings(moveBindings);
+    this.bindingSig = bindingsSignature(bindings);
+    this.rebuildCandidates();
     this.recomputeButtons();
   }
 
   setConfig(config: AimConfig): void {
+    const previousAdsToggle = this.config.adsToggle === true;
     this.config = config;
+    if (previousAdsToggle !== (config.adsToggle === true)) {
+      this.clearToggles();
+      this.rebuildCandidates();
+      this.relatchPresses(nowMs());
+    }
   }
 
   setBindings(bindings: KeyBadgeMapping[]): void {
+    const signature = bindingsSignature(bindings);
+    if (signature === this.bindingSig) {
+      this.bindings = bindings;
+      return;
+    }
     this.bindings = bindings;
-    this.recomputeButtons();
+    this.bindingSig = signature;
+    this.rebuildCandidates();
+    this.relatchPresses(nowMs());
   }
 
   setMoveBindings(moveBindings: MoveBindings): void {
     this.moveBindings = normalizeMoveBindings(moveBindings);
   }
 
-  setKeyState(code: string, pressed: boolean): void {
-    if (pressed) {
-      this.activeCodes.add(code);
-    } else {
-      this.activeCodes.delete(code);
-    }
-    this.recomputeButtons();
+  setWalkConfig(walkKeyCode?: string, walkSpeed?: number): void {
+    this.walkKeyCode = normalizeBindingCode(
+      sanitizeBindingCode(walkKeyCode),
+    );
+    const speed = Number.isFinite(walkSpeed)
+      ? (walkSpeed as number)
+      : DEFAULT_WALK_SPEED;
+    this.walkSpeed = clamp(speed, 0.2, 0.85);
   }
 
-  setMouseButton(button: number, pressed: boolean): void {
+  setModifier(modifier: ModifierKey, pressed: boolean): void {
+    if (pressed) {
+      this.heldModifiers.add(modifier);
+    } else {
+      this.heldModifiers.delete(modifier);
+    }
+  }
+
+  clearModifiers(): void {
+    this.heldModifiers.clear();
+  }
+
+  setKeyState(code: string, pressed: boolean, now: number = nowMs()): void {
+    const normalized = sanitizeBindingCode(code);
+    if (!normalized) return;
+    if (pressed) {
+      this.pressCode(normalized, now);
+    } else {
+      this.releaseCode(normalized, now);
+    }
+  }
+
+  setMouseButton(
+    button: number,
+    pressed: boolean,
+    now: number = nowMs(),
+  ): void {
     const code = MOUSE_BUTTON_CODES[button];
     if (!code) return;
-    this.setKeyState(code, pressed);
+    this.setKeyState(code, pressed, now);
+  }
+
+  /**
+   * Presses a virtual code (for example WheelUp/WheelDown) and releases it
+   * automatically after durationMs.
+   */
+  pulseKey(
+    code: string,
+    durationMs: number = WHEEL_PULSE_MS,
+    now: number = nowMs(),
+  ): void {
+    const normalized = normalizeBindingCode(sanitizeBindingCode(code));
+    if (!normalized) return;
+    const existing = this.pulseTimers.get(normalized);
+    if (existing !== undefined) {
+      clearTimeout(existing);
+      this.pulseTimers.delete(normalized);
+    }
+    if (!this.pressedCodes.has(normalized)) {
+      this.pressCode(normalized, now);
+    }
+    const timer = setTimeout(
+      () => {
+        this.pulseTimers.delete(normalized);
+        this.releaseCode(normalized, nowMs());
+      },
+      Math.max(1, Number.isFinite(durationMs) ? durationMs : WHEEL_PULSE_MS),
+    );
+    this.pulseTimers.set(normalized, timer);
   }
 
   addMouseDelta(dx: number, dy: number): void {
@@ -222,10 +448,22 @@ export class VirtualGamepadState {
     this.lastDtMsValue = 0;
     this.lastAdsActiveValue = false;
     this.stickPeakSamples.length = 0;
+    this.clearToggles();
+    this.recomputeButtons();
+  }
+
+  dispose(): void {
+    this.clearAllPulseTimers();
+    this.reset();
   }
 
   reset(): void {
-    this.activeCodes.clear();
+    this.clearAllPulseTimers();
+    this.closeAllActiveHistory(nowMs());
+    this.pressedCodes.clear();
+    this.toggleStates.clear();
+    this.toggleHistoryIds.clear();
+    this.heldModifiers.clear();
     this.mouseDx = 0;
     this.mouseDy = 0;
     this.aimState = createAimState();
@@ -256,6 +494,43 @@ export class VirtualGamepadState {
 
   get lastAdsActive(): boolean {
     return this.lastAdsActiveValue;
+  }
+
+  getPressedKeys(): string[] {
+    return Array.from(this.pressedCodes.keys()).sort();
+  }
+
+  getPressedButtons(): XboxButton[] {
+    return XBOX_BUTTONS.filter(
+      (button) => this.buttons[XBOX_BUTTON_INDEX[button]] === true,
+    );
+  }
+
+  isCodeBound(code: string): boolean {
+    const normalized = normalizeBindingCode(sanitizeBindingCode(code));
+    if (!normalized) return false;
+    if (this.resolveTargets(normalized).length > 0) return true;
+    return [
+      this.moveBindings.up,
+      this.moveBindings.down,
+      this.moveBindings.left,
+      this.moveBindings.right,
+      this.walkKeyCode,
+    ].some((moveCode) => moveCode !== '' && moveCode === normalized);
+  }
+
+  getLiveHudState(): LiveHudState {
+    const axes = this.computeAxes();
+    return {
+      pressedButtons: this.getPressedButtons(),
+      leftStick: { x: axes.leftX, y: axes.leftY },
+      rightStick: { x: axes.rightX, y: axes.rightY },
+      triggers: {
+        lt: this.buttons[XBOX_BUTTON_INDEX.LT] ? 1 : 0,
+        rt: this.buttons[XBOX_BUTTON_INDEX.RT] ? 1 : 0,
+      },
+      inputHistory: this.history.map((entry) => ({ ...entry })),
+    };
   }
 
   getPeakStick(now: number = nowMs()): number {
@@ -297,12 +572,29 @@ export class VirtualGamepadState {
     });
     this.prunePeakSamples(now);
 
-    const isPressed = (code: string): boolean =>
-      code !== '' && this.activeCodes.has(code);
-    const right = isPressed(this.moveBindings.right) ? 1 : 0;
-    const left = isPressed(this.moveBindings.left) ? 1 : 0;
-    const down = isPressed(this.moveBindings.down) ? 1 : 0;
-    const up = isPressed(this.moveBindings.up) ? 1 : 0;
+    const axes = this.computeAxes();
+    return {
+      axes: [axes.leftX, axes.leftY, axes.rightX, axes.rightY],
+      buttons: [...this.buttons],
+      isAds,
+      dtMs,
+    };
+  }
+
+  private computeAxes(): {
+    leftX: number;
+    leftY: number;
+    rightX: number;
+    rightY: number;
+  } {
+    const pressed = (code: string): boolean => {
+      if (!code) return false;
+      return this.pressedCodes.has(normalizeBindingCode(code));
+    };
+    const right = pressed(this.moveBindings.right) ? 1 : 0;
+    const left = pressed(this.moveBindings.left) ? 1 : 0;
+    const down = pressed(this.moveBindings.down) ? 1 : 0;
+    const up = pressed(this.moveBindings.up) ? 1 : 0;
     let axisX = right - left;
     let axisY = down - up;
     const leftMagnitude = Math.hypot(axisX, axisY);
@@ -310,13 +602,203 @@ export class VirtualGamepadState {
       axisX /= leftMagnitude;
       axisY /= leftMagnitude;
     }
+    const walking =
+      this.walkKeyCode !== '' && this.pressedCodes.has(this.walkKeyCode);
+    if (walking) {
+      axisX *= this.walkSpeed;
+      axisY *= this.walkSpeed;
+    }
 
+    const stickX = this.lastStickXValue;
+    const stickY = this.lastStickYValue;
+    if (this.config.mouseTargetStick === 'left') {
+      return {
+        leftX: cleanSigned(axisX + stickX),
+        leftY: cleanSigned(axisY + stickY),
+        rightX: 0,
+        rightY: 0,
+      };
+    }
     return {
-      axes: [axisX, axisY, stick.x, stick.y],
-      buttons: [...this.buttons],
-      isAds,
-      dtMs,
+      leftX: cleanSigned(axisX),
+      leftY: cleanSigned(axisY),
+      rightX: cleanSigned(stickX),
+      rightY: cleanSigned(stickY),
     };
+  }
+
+  private rebuildCandidates(): void {
+    this.candidates = collectCandidates(
+      this.bindings,
+      this.config.adsToggle === true,
+    );
+    this.candidateById.clear();
+    for (const candidate of this.candidates) {
+      this.candidateById.set(candidate.bindingId, candidate);
+    }
+  }
+
+  private resolveTargets(code: string): ResolvedBinding[] {
+    const matches = this.candidates.filter(
+      (candidate) =>
+        candidate.keyCode === code &&
+        candidate.modifiers.every((modifier) =>
+          this.heldModifiers.has(modifier),
+        ),
+    );
+    if (matches.length === 0) return [];
+    let maxModifiers = 0;
+    for (const match of matches) {
+      if (match.modifiers.length > maxModifiers) {
+        maxModifiers = match.modifiers.length;
+      }
+    }
+    return matches
+      .filter((match) => match.modifiers.length === maxModifiers)
+      .sort((left, right) => left.order - right.order);
+  }
+
+  private pressCode(code: string, now: number): void {
+    if (this.pressedCodes.has(code)) return;
+    const targets = this.resolveTargets(code);
+    const latch: LatchedPress = { targets, holds: [] };
+    this.pressedCodes.set(code, latch);
+    for (const target of targets) {
+      if (target.toggle) {
+        this.toggleBinding(target, now);
+      } else {
+        const historyId = this.recordHistory(target, now);
+        latch.holds.push({ button: target.button, historyId });
+      }
+    }
+    this.recomputeButtons();
+  }
+
+  private releaseCode(code: string, now: number): void {
+    const latch = this.pressedCodes.get(code);
+    if (!latch) return;
+    this.pressedCodes.delete(code);
+    for (const hold of latch.holds) {
+      this.closeHistoryEntry(hold.historyId, now);
+    }
+    this.recomputeButtons();
+  }
+
+  private toggleBinding(target: ResolvedBinding, now: number): void {
+    const isOn = this.toggleStates.get(target.bindingId) === true;
+    if (isOn) {
+      this.toggleStates.delete(target.bindingId);
+      const historyId = this.toggleHistoryIds.get(target.bindingId);
+      if (historyId !== undefined) {
+        this.closeHistoryEntry(historyId, now);
+        this.toggleHistoryIds.delete(target.bindingId);
+      }
+      return;
+    }
+    this.toggleStates.set(target.bindingId, true);
+    const historyId = this.recordHistory(target, now);
+    this.toggleHistoryIds.set(target.bindingId, historyId);
+  }
+
+  private clearToggles(now: number = nowMs()): void {
+    for (const historyId of this.toggleHistoryIds.values()) {
+      this.closeHistoryEntry(historyId, now);
+    }
+    this.toggleHistoryIds.clear();
+    this.toggleStates.clear();
+  }
+
+  private relatchPresses(now: number): void {
+    const codes = Array.from(this.pressedCodes.keys());
+    for (const code of codes) {
+      const latch = this.pressedCodes.get(code);
+      if (!latch) continue;
+      for (const hold of latch.holds) {
+        this.closeHistoryEntry(hold.historyId, now);
+      }
+    }
+    for (const bindingId of Array.from(this.toggleStates.keys())) {
+      if (!this.candidateById.has(bindingId)) {
+        const historyId = this.toggleHistoryIds.get(bindingId);
+        if (historyId !== undefined) {
+          this.closeHistoryEntry(historyId, now);
+          this.toggleHistoryIds.delete(bindingId);
+        }
+        this.toggleStates.delete(bindingId);
+      }
+    }
+    for (const code of codes) {
+      const targets = this.resolveTargets(code);
+      const latch: LatchedPress = { targets, holds: [] };
+      for (const target of targets) {
+        if (!target.toggle) {
+          const historyId = this.recordHistory(target, now);
+          latch.holds.push({ button: target.button, historyId });
+        }
+      }
+      this.pressedCodes.set(code, latch);
+    }
+    this.recomputeButtons();
+  }
+
+  private recomputeButtons(): void {
+    const activeButtons = new Set<XboxButton>();
+    for (const [bindingId, isOn] of this.toggleStates) {
+      if (!isOn) continue;
+      const candidate = this.candidateById.get(bindingId);
+      if (candidate) activeButtons.add(candidate.button);
+    }
+    for (const latch of this.pressedCodes.values()) {
+      for (const target of latch.targets) {
+        if (!target.toggle) activeButtons.add(target.button);
+      }
+    }
+    for (const button of XBOX_BUTTONS) {
+      this.buttons[XBOX_BUTTON_INDEX[button]] = activeButtons.has(button);
+    }
+    this.buttons[16] = false;
+  }
+
+  private recordHistory(target: ResolvedBinding, now: number): number {
+    const id = this.historyNextId;
+    this.historyNextId += 1;
+    const entry: InputHistoryEntry = {
+      id,
+      button: target.button,
+      label: target.label,
+      comboText: target.comboText,
+      startedAt: now,
+      endedAt: null,
+      active: true,
+    };
+    this.history.push(entry);
+    while (this.history.length > MAX_HISTORY_ENTRIES) {
+      this.history.shift();
+    }
+    return id;
+  }
+
+  private closeHistoryEntry(historyId: number, now: number): void {
+    const entry = this.history.find((item) => item.id === historyId);
+    if (!entry || !entry.active) return;
+    entry.active = false;
+    entry.endedAt = now;
+  }
+
+  private closeAllActiveHistory(now: number): void {
+    for (const entry of this.history) {
+      if (entry.active) {
+        entry.active = false;
+        entry.endedAt = now;
+      }
+    }
+  }
+
+  private clearAllPulseTimers(): void {
+    for (const timer of this.pulseTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.pulseTimers.clear();
   }
 
   private prunePeakSamples(now: number): void {
@@ -333,19 +815,6 @@ export class VirtualGamepadState {
       );
     }
   }
-
-  private recomputeButtons(): void {
-    const activeButtons = new Set<XboxButton>();
-    for (const binding of this.bindings) {
-      if (binding.keyCode !== '' && this.activeCodes.has(binding.keyCode)) {
-        activeButtons.add(binding.button);
-      }
-    }
-    for (const button of XBOX_BUTTONS) {
-      this.buttons[XBOX_BUTTON_INDEX[button]] = activeButtons.has(button);
-    }
-    this.buttons[16] = false;
-  }
 }
 
 export interface GamepadBridgeCallbacks {
@@ -353,6 +822,8 @@ export interface GamepadBridgeCallbacks {
   getAimConfig: () => AimConfig;
   getBindings?: () => KeyBadgeMapping[];
   getMoveBindings?: () => MoveBindings | undefined;
+  getWalkKeyCode?: () => string | undefined;
+  getWalkSpeed?: () => number | undefined;
   onActiveKeysChange?: (keys: string[]) => void;
   onActiveButtonsChange?: (buttons: XboxButton[]) => void;
   onPointerLockChange?: (locked: boolean) => void;
@@ -368,6 +839,7 @@ export interface GamepadBridge {
   isPointerLocked(): boolean;
   getState(): VirtualGamepadState;
   getTelemetry(): AimTelemetry;
+  getLiveHudState(): LiveHudState;
   destroy(): void;
 }
 
@@ -613,6 +1085,13 @@ function nowMs(): number {
     : Date.now();
 }
 
+function modifierForCode(code: string): ModifierKey | null {
+  if (code === 'ControlLeft' || code === 'ControlRight') return 'ctrl';
+  if (code === 'AltLeft' || code === 'AltRight') return 'alt';
+  if (code === 'ShiftLeft' || code === 'ShiftRight') return 'shift';
+  return null;
+}
+
 export function createGamepadBridge(
   callbacks: GamepadBridgeCallbacks,
 ): GamepadBridge {
@@ -627,7 +1106,6 @@ export function createGamepadBridge(
     getBindings(),
     getMoveBindings(),
   );
-  const activeKeys = new Set<string>();
   let lastKeysSignature: string | null = null;
   let lastButtonsSignature: string | null = null;
   let registeredMode: EngineMode | null = null;
@@ -638,6 +1116,7 @@ export function createGamepadBridge(
   let rawDy = 0;
   let unadjustedBlocked = false;
   const mouseEventTimes: number[] = [];
+  const pulseEmitTimers = new Set<number>();
 
   const virtualAxes: [number, number, number, number] = [0, 0, 0, 0];
   const virtualButtons = Array.from({ length: 17 }, () => ({
@@ -676,21 +1155,14 @@ export function createGamepadBridge(
   function emitHighlights(force = false): void {
     if (destroyed && !force) return;
 
-    const keys = Array.from(activeKeys).sort();
+    const keys = state.getPressedKeys();
     const keySignature = keys.join('|');
     if (force || keySignature !== lastKeysSignature) {
       lastKeysSignature = keySignature;
       callbacks.onActiveKeysChange?.(keys);
     }
 
-    const bindings = getBindings();
-    const activeButtons = new Set<XboxButton>();
-    for (const binding of bindings) {
-      if (activeKeys.has(binding.keyCode)) activeButtons.add(binding.button);
-    }
-    const buttons = XBOX_BUTTONS.filter((button) =>
-      activeButtons.has(button),
-    );
+    const buttons = state.getPressedButtons();
     const buttonSignature = buttons.join('|');
     if (force || buttonSignature !== lastButtonsSignature) {
       lastButtonsSignature = buttonSignature;
@@ -698,15 +1170,14 @@ export function createGamepadBridge(
     }
   }
 
-  function addActiveCode(code: string): void {
-    if (activeKeys.has(code)) return;
-    activeKeys.add(code);
-    emitHighlights();
-  }
-
-  function removeActiveCode(code: string): void {
-    if (!activeKeys.delete(code)) return;
-    emitHighlights();
+  function syncStateFromCallbacks(): void {
+    state.setConfig(callbacks.getAimConfig());
+    state.setBindings(getBindings());
+    state.setMoveBindings(getMoveBindings());
+    state.setWalkConfig(
+      callbacks.getWalkKeyCode?.(),
+      callbacks.getWalkSpeed?.(),
+    );
   }
 
   function recordMouseEvent(timestamp: number): void {
@@ -734,9 +1205,7 @@ export function createGamepadBridge(
   }
 
   function updateGamepadFrame(): Gamepad {
-    state.setConfig(callbacks.getAimConfig());
-    state.setBindings(getBindings());
-    state.setMoveBindings(getMoveBindings());
+    syncStateFromCallbacks();
     const frame = state.readFrame();
     virtualAxes[0] = frame.axes[0];
     virtualAxes[1] = frame.axes[1];
@@ -825,69 +1294,91 @@ export function createGamepadBridge(
     return requestPointerLock();
   }
 
+  function syncModifiersFromKeyDown(event: KeyboardEvent): void {
+    state.setModifier('ctrl', event.ctrlKey === true);
+    state.setModifier('alt', event.altKey === true);
+    state.setModifier('shift', event.shiftKey === true);
+    const modifier = modifierForCode(event.code);
+    if (modifier) state.setModifier(modifier, true);
+  }
+
+  function syncModifiersFromMouseLike(event: MouseEvent | WheelEvent): void {
+    if (typeof event.ctrlKey === 'boolean') {
+      state.setModifier('ctrl', event.ctrlKey);
+    }
+    if (typeof event.altKey === 'boolean') {
+      state.setModifier('alt', event.altKey);
+    }
+    if (typeof event.shiftKey === 'boolean') {
+      state.setModifier('shift', event.shiftKey);
+    }
+  }
+
   function onKeyDown(event: KeyboardEvent): void {
     if (isHudEvent(event) || isEditableTarget(event.target)) return;
     if (event.repeat) return;
-    const mode = callbacks.getMode();
     const code = event.code;
-    const bindings = getBindings();
-    const moveBindings = getMoveBindings();
-    const movementCodes = [
-      moveBindings.up,
-      moveBindings.down,
-      moveBindings.left,
-      moveBindings.right,
-    ].filter((bindCode) => bindCode !== '');
-    const isBound =
-      bindings.some(
-        (binding) => binding.keyCode !== '' && binding.keyCode === code,
-      ) || movementCodes.includes(code);
-
+    if (!code) return;
+    syncModifiersFromKeyDown(event);
+    syncStateFromCallbacks();
+    const mode = callbacks.getMode();
     if (
       mode === 'aim-engine' &&
-      isBound &&
       code !== 'Escape' &&
-      !event.altKey &&
-      !event.ctrlKey &&
-      !event.metaKey
+      state.isCodeBound(code)
     ) {
       event.preventDefault();
     }
-
-    if (mode === 'aim-engine') {
-      state.setConfig(callbacks.getAimConfig());
-      state.setBindings(bindings);
-      state.setMoveBindings(moveBindings);
-      state.setKeyState(code, true);
-    }
-    addActiveCode(code);
+    state.setKeyState(code, true);
+    emitHighlights();
   }
 
   function onKeyUp(event: KeyboardEvent): void {
-    if (callbacks.getMode() === 'aim-engine') {
-      state.setKeyState(event.code, false);
-    }
-    removeActiveCode(event.code);
+    const code = event.code;
+    if (!code) return;
+    const modifier = modifierForCode(code);
+    if (modifier) state.setModifier(modifier, false);
+    state.setKeyState(code, false);
+    emitHighlights();
   }
 
   function onMouseDown(event: MouseEvent): void {
     if (isHudEvent(event) || isEditableTarget(event.target)) return;
     const code = MOUSE_BUTTON_CODES[event.button];
     if (!code) return;
-    if (callbacks.getMode() === 'aim-engine') {
-      state.setConfig(callbacks.getAimConfig());
-      state.setBindings(getBindings());
-      state.setMoveBindings(getMoveBindings());
-      state.setMouseButton(event.button, true);
-    }
-    addActiveCode(code);
+    syncModifiersFromMouseLike(event);
+    syncStateFromCallbacks();
+    state.setMouseButton(event.button, true);
+    emitHighlights();
   }
 
   function onMouseUp(event: MouseEvent): void {
     const code = MOUSE_BUTTON_CODES[event.button];
     if (!code) return;
     state.setMouseButton(event.button, false);
-    removeActiveCode(code);
+    emitHighlights();
+  }
+
+  function onWheel(event: WheelEvent): void {
+    if (isHudEvent(event) || isEditableTarget(event.target)) return;
+    const code = wheelCodeFromDelta(event.deltaY);
+    if (!code) return;
+    syncModifiersFromMouseLike(event);
+    syncStateFromCallbacks();
+    if (!state.isCodeBound(code)) return;
+    const mode = callbacks.getMode();
+    if (mode === 'aim-engine' || isPointerLocked()) {
+      event.preventDefault();
+    }
+    state.pulseKey(code, WHEEL_PULSE_MS);
+    emitHighlights();
+    if (typeof window !== 'undefined') {
+      const timer = window.setTimeout(() => {
+        pulseEmitTimers.delete(timer);
+        if (!destroyed) emitHighlights();
+      }, WHEEL_PULSE_MS + 10);
+      pulseEmitTimers.add(timer);
+    }
   }
 
   function onPointerMove(event: Event): void {
@@ -921,6 +1412,7 @@ export function createGamepadBridge(
       lockError = null;
     } else {
       state.clearMouseDelta();
+      emitHighlights();
     }
     callbacks.onPointerLockChange?.(pointerLocked);
   }
@@ -930,6 +1422,7 @@ export function createGamepadBridge(
     lockError =
       'Pointer Lock request failed. Click the game view to focus it, then press F7 to try again.';
     state.clearMouseDelta();
+    emitHighlights();
     callbacks.onPointerLockChange?.(false);
   }
 
@@ -971,16 +1464,13 @@ export function createGamepadBridge(
     registration.mode = mode;
     refreshGetGamepadsPatch();
 
-    state.setConfig(callbacks.getAimConfig());
-    state.setBindings(getBindings());
-    state.setMoveBindings(getMoveBindings());
+    syncStateFromCallbacks();
     mouseEventTimes.length = 0;
     rawDx = 0;
     rawDy = 0;
+    state.reset();
 
     if (mode === 'aim-engine') {
-      state.reset();
-      for (const code of activeKeys) state.setKeyState(code, true);
       pointerLocked = isPointerLocked();
       dispatchGamepadEvent('gamepadconnected');
     } else {
@@ -988,27 +1478,35 @@ export function createGamepadBridge(
         exitPointerLock();
         dispatchGamepadEvent('gamepaddisconnected');
       }
-      state.reset();
       pointerLocked = false;
       lockError = null;
     }
+    emitHighlights(true);
   }
 
   function refresh(): void {
     if (destroyed) return;
-    state.setConfig(callbacks.getAimConfig());
-    state.setBindings(getBindings());
-    state.setMoveBindings(getMoveBindings());
+    syncStateFromCallbacks();
     emitHighlights(true);
   }
 
   function resetInput(): void {
-    activeKeys.clear();
+    if (destroyed) return;
     state.reset();
     mouseEventTimes.length = 0;
     rawDx = 0;
     rawDy = 0;
     emitHighlights(true);
+  }
+
+  function onWindowBlur(): void {
+    resetInput();
+  }
+
+  function onDocumentVisibilityChange(): void {
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+      resetInput();
+    }
   }
 
   function destroy(): void {
@@ -1018,8 +1516,9 @@ export function createGamepadBridge(
       exitPointerLock();
       dispatchGamepadEvent('gamepaddisconnected');
     }
-    activeKeys.clear();
-    state.reset();
+    for (const timer of pulseEmitTimers) window.clearTimeout(timer);
+    pulseEmitTimers.clear();
+    state.dispose();
     removeListeners();
     activeBridges.delete(registration);
     if (activeBridges.size === 0) {
@@ -1041,11 +1540,14 @@ export function createGamepadBridge(
     window.addEventListener('keyup', onKeyUp, true);
     window.addEventListener('mousedown', onMouseDown, true);
     window.addEventListener('mouseup', onMouseUp, true);
+    window.addEventListener('wheel', onWheel, { capture: true, passive: false });
     window.addEventListener(eventSource, onPointerMove, true);
     window.addEventListener('contextmenu', onContextMenu, true);
     window.addEventListener('click', onDocumentClick, true);
+    window.addEventListener('blur', onWindowBlur);
     document.addEventListener('pointerlockchange', onPointerLockChange);
     document.addEventListener('pointerlockerror', onPointerLockError);
+    document.addEventListener('visibilitychange', onDocumentVisibilityChange);
   }
 
   function removeListeners(): void {
@@ -1054,11 +1556,14 @@ export function createGamepadBridge(
     window.removeEventListener('keyup', onKeyUp, true);
     window.removeEventListener('mousedown', onMouseDown, true);
     window.removeEventListener('mouseup', onMouseUp, true);
+    window.removeEventListener('wheel', onWheel, true);
     window.removeEventListener(eventSource, onPointerMove, true);
     window.removeEventListener('contextmenu', onContextMenu, true);
     window.removeEventListener('click', onDocumentClick, true);
+    window.removeEventListener('blur', onWindowBlur);
     document.removeEventListener('pointerlockchange', onPointerLockChange);
     document.removeEventListener('pointerlockerror', onPointerLockError);
+    document.removeEventListener('visibilitychange', onDocumentVisibilityChange);
   }
 
   activeBridges.add(registration);
@@ -1076,6 +1581,7 @@ export function createGamepadBridge(
     isPointerLocked,
     getState: () => state,
     getTelemetry,
+    getLiveHudState: () => state.getLiveHudState(),
     destroy,
   };
 }

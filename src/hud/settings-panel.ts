@@ -2,7 +2,11 @@ import {
   PROFILE_LIMITS,
   type ProfileStore,
 } from '../core/profile-store';
-import type { EngineMode, GameProfile } from '../core/types';
+import type {
+  AimTelemetry,
+  EngineMode,
+  GameProfile,
+} from '../core/types';
 
 export interface SettingsPanelHost {
   getStore(): ProfileStore;
@@ -12,9 +16,12 @@ export interface SettingsPanelHost {
   duplicateProfile(): void;
   deleteProfile(): void;
   resetBadgePositions(): void;
+  clearAllKeys(): void;
+  loadFpsPreset(): void;
   selectProfile(profileId: string): void;
   exportProfileJson(): string;
   importProfileJson(text: string): boolean;
+  getTelemetry(): AimTelemetry;
   toast(message: string): void;
 }
 
@@ -25,9 +32,21 @@ type AimNumericKey =
   | 'antiDeadzone'
   | 'noiseGate'
   | 'responseCurve'
-  | 'maxDelta';
+  | 'maxDelta'
+  | 'smoothing'
+  | 'holdMs';
 
 type SliderKey = AimNumericKey | 'hudOpacity';
+
+type TelemetryKey =
+  | 'mode'
+  | 'pointerLocked'
+  | 'lockError'
+  | 'mouseEventsPerSec'
+  | 'rawDxDy'
+  | 'stickXy'
+  | 'gamepadInjected'
+  | 'unadjustedBlocked';
 
 interface SliderDefinition {
   key: SliderKey;
@@ -37,10 +56,34 @@ interface SliderDefinition {
   max: number;
   step: number;
   format: (value: number) => string;
+  description: string;
+  fallback?: number;
 }
+
+const TELEMETRY_POLL_MS = 100;
 
 const formatDecimal = (value: number): string => value.toFixed(2);
 const formatInteger = (value: number): string => String(Math.round(value));
+const formatMilliseconds = (value: number): string =>
+  `${Math.round(value)} ms`;
+
+const MODE_EXPLANATION =
+  'Overlay + Pointer Lock Fix only shows the HUD and fixes mouse locking. Virtual Aim Engine turns mouse movement into the right stick so the aim sliders below take effect.';
+
+const OVERLAY_ONLY_BANNER_HTML = `
+  <div class="xah-banner-title">Aim sliders are inactive in Overlay + Pointer Lock Fix mode</div>
+  <div class="xah-banner-text">The aim controls below do NOT control mouse aiming in overlay-only mode. To enable mouse aiming:</div>
+  <ol class="xah-banner-steps">
+    <li>Press <kbd>F8</kbd> to turn off Better xCloud <strong>Mouse &amp; Keyboard</strong>.</li>
+    <li>Switch <strong>Engine mode</strong> to <strong>aim-engine</strong> ("Virtual Aim Engine").</li>
+    <li>Press <kbd>F7</kbd> to lock the mouse and start aiming.</li>
+  </ol>
+`;
+
+const AIM_ENGINE_BANNER_HTML = `
+  <div class="xah-banner-title"><span class="xah-banner-dot"></span>Virtual Aim Engine is active</div>
+  <div class="xah-banner-text">Click the game view or press <kbd>F7</kbd> to lock the mouse. The aim sliders below are live.</div>
+`;
 
 const SLIDER_DEFINITIONS: readonly SliderDefinition[] = [
   {
@@ -50,6 +93,8 @@ const SLIDER_DEFINITIONS: readonly SliderDefinition[] = [
     ...PROFILE_LIMITS.sensitivity,
     step: 0.05,
     format: formatDecimal,
+    description:
+      'Left/right turning speed. Higher = faster turn; lower = slower, more precise turn.',
   },
   {
     key: 'sensitivityY',
@@ -58,6 +103,8 @@ const SLIDER_DEFINITIONS: readonly SliderDefinition[] = [
     ...PROFILE_LIMITS.sensitivity,
     step: 0.05,
     format: formatDecimal,
+    description:
+      'Up/down look speed. Higher = faster look; lower = steadier vertical aim.',
   },
   {
     key: 'adsMultiplier',
@@ -66,46 +113,80 @@ const SLIDER_DEFINITIONS: readonly SliderDefinition[] = [
     ...PROFILE_LIMITS.adsMultiplier,
     step: 0.05,
     format: formatDecimal,
+    description:
+      'Aim speed while holding aim (LT / right mouse). Lower = steadier aim; higher = faster aim while zoomed.',
   },
   {
     key: 'antiDeadzone',
     id: 'xah-anti-deadzone',
-    label: 'Radial Anti-deadzone',
+    label: 'Anti-deadzone',
     ...PROFILE_LIMITS.antiDeadzone,
     step: 0.01,
     format: formatDecimal,
+    description:
+      'Minimum push sent to the game so tiny mouse moves are not ignored. Raise if slow movement does nothing; lower if the camera jumps.',
   },
   {
     key: 'noiseGate',
     id: 'xah-noise-gate',
-    label: 'Noise Gate',
+    label: 'Noise gate',
     ...PROFILE_LIMITS.noiseGate,
     step: 0.05,
     format: formatDecimal,
+    description:
+      'Ignores tiny accidental jitter when your hand rests still. Raise if the camera shakes while still; lower if very slow drags drop out.',
   },
   {
     key: 'responseCurve',
     id: 'xah-response-curve',
-    label: 'Response Curve',
+    label: 'Response curve',
     ...PROFILE_LIMITS.responseCurve,
     step: 0.05,
     format: formatDecimal,
+    description:
+      'Changes the feel of small moves and fast flicks. Higher = calmer small moves and faster big flicks; 1 = straight/linear.',
   },
   {
     key: 'maxDelta',
     id: 'xah-max-delta',
-    label: 'Max Delta',
+    label: 'Max delta',
     ...PROFILE_LIMITS.maxDelta,
     step: 1,
     format: formatInteger,
+    description:
+      'Fastest mouse flick mapped to full stick speed. Lower = reaches full turn speed sooner; higher = needs bigger swipes.',
+  },
+  {
+    key: 'smoothing',
+    id: 'xah-smoothing',
+    label: 'Smoothing',
+    ...PROFILE_LIMITS.smoothing,
+    step: 0.05,
+    format: formatDecimal,
+    fallback: 0.25,
+    description:
+      'Blends mouse frames for a steadier camera. Higher = smoother feel with a little more lag; 0 = instant raw feel.',
+  },
+  {
+    key: 'holdMs',
+    id: 'xah-hold-ms',
+    label: 'Hold time (ms)',
+    ...PROFILE_LIMITS.holdMs,
+    step: 2,
+    format: formatMilliseconds,
+    fallback: 24,
+    description:
+      'How long the last aim push lingers between mouse updates so movement does not stutter back to zero. Raise slightly if aiming feels choppy; lower if it keeps drifting after you stop.',
   },
   {
     key: 'hudOpacity',
     id: 'xah-hud-opacity',
-    label: 'HUD Opacity',
+    label: 'HUD opacity',
     ...PROFILE_LIMITS.hudOpacity,
     step: 0.01,
     format: formatDecimal,
+    description:
+      'Fades the on-screen key labels. Higher = clearer; lower = more see-through.',
   },
 ];
 
@@ -119,7 +200,7 @@ const PANEL_CSS = `
   top: 14px;
   right: 14px;
   z-index: 40;
-  width: min(360px, calc(100vw - 28px));
+  width: min(380px, calc(100vw - 28px));
   max-height: calc(100vh - 28px);
   overflow-y: auto;
   padding: 14px;
@@ -236,6 +317,9 @@ const PANEL_CSS = `
   line-height: 1.25;
   cursor: pointer;
 }
+.xah-btn-wide {
+  grid-column: 1 / -1;
+}
 .xah-btn:hover:not(:disabled) {
   background: rgba(255, 255, 255, 0.14);
   border-color: rgba(255, 255, 255, 0.35);
@@ -256,7 +340,7 @@ const PANEL_CSS = `
   font-size: 10px;
 }
 .xah-field {
-  margin-bottom: 9px;
+  margin-bottom: 11px;
 }
 .xah-field:last-child {
   margin-bottom: 0;
@@ -286,6 +370,15 @@ const PANEL_CSS = `
   accent-color: #38bdf8;
   cursor: pointer;
 }
+.xah-help {
+  margin: 4px 0 0;
+  color: #94a3b8;
+  font-size: 10.5px;
+  line-height: 1.4;
+}
+.xah-help-indented {
+  margin: 4px 0 2px 22px;
+}
 .xah-check {
   display: flex;
   align-items: flex-start;
@@ -304,6 +397,114 @@ const PANEL_CSS = `
   accent-color: #38bdf8;
   cursor: pointer;
 }
+.xah-banner {
+  margin-bottom: 11px;
+  padding: 9px 10px;
+  border-radius: 8px;
+  border: 1px solid;
+  font-size: 11px;
+  line-height: 1.4;
+}
+.xah-banner-warning {
+  border-color: #f59e0b;
+  background: rgba(120, 53, 15, 0.58);
+  color: #fef3c7;
+}
+.xah-banner-warning .xah-banner-title {
+  margin-bottom: 3px;
+  color: #fde68a;
+  font-size: 11.5px;
+  font-weight: 800;
+}
+.xah-banner-ok {
+  border-color: rgba(52, 211, 153, 0.55);
+  background: rgba(6, 78, 59, 0.42);
+  color: #d1fae5;
+}
+.xah-banner-ok .xah-banner-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 2px;
+  color: #a7f3d0;
+  font-size: 11px;
+  font-weight: 800;
+}
+.xah-banner-dot {
+  flex: 0 0 auto;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #34d399;
+  box-shadow: 0 0 0 3px rgba(52, 211, 153, 0.22);
+}
+.xah-banner-text {
+  color: inherit;
+}
+.xah-banner-steps {
+  margin: 5px 0 0;
+  padding-left: 19px;
+}
+.xah-banner-steps li {
+  margin: 2px 0;
+}
+.xah-banner kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: 4px;
+  border: 1px solid rgba(255, 255, 255, 0.38);
+  background: rgba(0, 0, 0, 0.28);
+  color: #ffffff;
+  font-family: inherit;
+  font-size: 10px;
+  font-weight: 800;
+  line-height: 1;
+}
+.xah-telemetry {
+  margin: 0;
+  padding: 8px 9px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.035);
+}
+.xah-telemetry-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 3px 0;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+}
+.xah-telemetry-row:last-child {
+  border-bottom: none;
+}
+.xah-telemetry-row dt {
+  flex: 0 0 auto;
+  color: #94a3b8;
+  font-size: 10.5px;
+}
+.xah-telemetry-row dd {
+  min-width: 0;
+  margin: 0;
+  color: #e2e8f0;
+  font-size: 10.5px;
+  font-weight: 700;
+  text-align: right;
+  word-break: break-word;
+  font-variant-numeric: tabular-nums;
+}
+.xah-telemetry-row dd.xah-telemetry-good {
+  color: #6ee7b7;
+}
+.xah-telemetry-row dd.xah-telemetry-error {
+  color: #fca5a5;
+  font-weight: 600;
+  text-align: left;
+}
 `;
 
 function sliderFieldHtml(definition: SliderDefinition): string {
@@ -321,8 +522,17 @@ function sliderFieldHtml(definition: SliderDefinition): string {
         max="${definition.max}"
         step="${definition.step}"
       />
+      <p class="xah-help">${definition.description}</p>
     </div>
   `;
+}
+
+function telemetryRowHtml(key: TelemetryKey, label: string): string {
+  return `<div class="xah-telemetry-row"><dt>${label}</dt><dd data-telemetry="${key}">-</dd></div>`;
+}
+
+function formatMetric(value: number, digits: number): string {
+  return Number.isFinite(value) ? value.toFixed(digits) : (0).toFixed(digits);
 }
 
 function sanitizeFileName(name: string): string {
@@ -343,12 +553,16 @@ export class SettingsPanel {
   private readonly hudVisibleCheckbox: HTMLInputElement;
   private readonly unadjustedCheckbox: HTMLInputElement;
   private readonly fileInput: HTMLInputElement;
+  private readonly aimBanner: HTMLDivElement;
   private readonly sliderInputs = new Map<
     SliderKey,
     { input: HTMLInputElement; readout: HTMLOutputElement; definition: SliderDefinition }
   >();
+  private readonly telemetryElements = new Map<TelemetryKey, HTMLElement>();
   private optionsSignature = '';
   private open = false;
+  private destroyed = false;
+  private telemetryTimer: number | null = null;
 
   constructor(shadowRoot: ShadowRoot, mount: HTMLElement, host: SettingsPanelHost) {
     this.host = host;
@@ -383,6 +597,8 @@ export class SettingsPanel {
         <label class="xah-label" for="xah-profile">Profile</label>
         <select id="xah-profile" class="xah-select"></select>
         <div class="xah-actions">
+          <button class="xah-btn xah-btn-wide" type="button" data-action="clear-keys">Clear all keys</button>
+          <button class="xah-btn xah-btn-wide" type="button" data-action="fps-preset">Load FPS preset (WASD)</button>
           <button class="xah-btn" type="button" data-action="new">New</button>
           <button class="xah-btn" type="button" data-action="duplicate">Duplicate</button>
           <button class="xah-btn" type="button" data-action="delete">Delete</button>
@@ -391,20 +607,37 @@ export class SettingsPanel {
           <button class="xah-btn" type="button" data-action="import">Import JSON</button>
         </div>
         <input id="xah-import-file" type="file" accept=".json,application/json" hidden />
-        <div class="xah-note">JSON import/export handles one sanitized profile at a time.</div>
+        <div class="xah-note">New profiles start blank. JSON import/export handles one sanitized profile at a time.</div>
       </section>
 
       <section class="xah-section">
-        <label class="xah-label" for="xah-mode">Mode</label>
+        <label class="xah-label" for="xah-mode">Engine mode</label>
         <select id="xah-mode" class="xah-select">
           <option value="overlay-only">Overlay + Pointer Lock Fix</option>
           <option value="aim-engine">Virtual Aim Engine</option>
         </select>
+        <p class="xah-help">${MODE_EXPLANATION}</p>
       </section>
 
       <section class="xah-section">
         <div class="xah-section-title">Aim Calibration</div>
+        <div id="xah-aim-banner" class="xah-banner" role="status"></div>
         ${aimSliders.map(sliderFieldHtml).join('')}
+      </section>
+
+      <section class="xah-section">
+        <div class="xah-section-title">Live Aim Telemetry</div>
+        <dl class="xah-telemetry">
+          ${telemetryRowHtml('mode', 'Mode')}
+          ${telemetryRowHtml('pointerLocked', 'Pointer Lock')}
+          ${telemetryRowHtml('lockError', 'Lock error')}
+          ${telemetryRowHtml('mouseEventsPerSec', 'Mouse events/s')}
+          ${telemetryRowHtml('rawDxDy', 'Raw dx / dy')}
+          ${telemetryRowHtml('stickXy', 'Stick X / Y')}
+          ${telemetryRowHtml('gamepadInjected', 'Virtual gamepad injected')}
+          ${telemetryRowHtml('unadjustedBlocked', 'unadjustedMovement stripped')}
+        </dl>
+        <div class="xah-note">Updates 10 times per second only while this panel is open.</div>
       </section>
 
       <section class="xah-section">
@@ -412,12 +645,14 @@ export class SettingsPanel {
         ${opacitySlider ? sliderFieldHtml(opacitySlider) : ''}
         <label class="xah-check">
           <input id="xah-disable-unadjusted" type="checkbox" />
-          <span>Pointer Lock compatibility fix (disable unadjustedMovement)</span>
+          <span>Disable unadjustedMovement</span>
         </label>
+        <p class="xah-help xah-help-indented">Turns off Chromium's raw-input Pointer Lock option when Edge or Windows makes the mouse jitter or fail to lock.</p>
         <label class="xah-check">
           <input id="xah-hud-visible" type="checkbox" />
-          <span>Show HUD overlay (Alt+H)</span>
+          <span>HUD visible</span>
         </label>
+        <p class="xah-help xah-help-indented">Shows or hides the on-screen key labels. Same as pressing Alt+H.</p>
       </section>
     `;
 
@@ -439,6 +674,9 @@ export class SettingsPanel {
     this.fileInput = this.root.querySelector(
       '#xah-import-file',
     ) as HTMLInputElement;
+    this.aimBanner = this.root.querySelector(
+      '#xah-aim-banner',
+    ) as HTMLDivElement;
 
     for (const definition of SLIDER_DEFINITIONS) {
       const input = this.root.querySelector(
@@ -450,6 +688,13 @@ export class SettingsPanel {
       this.sliderInputs.set(definition.key, { input, readout, definition });
     }
 
+    for (const element of Array.from(
+      this.root.querySelectorAll<HTMLElement>('[data-telemetry]'),
+    )) {
+      const key = element.dataset.telemetry as TelemetryKey | undefined;
+      if (key) this.telemetryElements.set(key, element);
+    }
+
     this.bindEvents();
     this.refresh();
   }
@@ -459,9 +704,15 @@ export class SettingsPanel {
   }
 
   setOpen(open: boolean): void {
+    if (this.destroyed) return;
     this.open = open;
     this.root.hidden = !open;
-    if (open) this.refresh();
+    if (open) {
+      this.refresh();
+      this.startTelemetryPolling();
+    } else {
+      this.stopTelemetryPolling();
+    }
   }
 
   toggle(): boolean {
@@ -469,7 +720,17 @@ export class SettingsPanel {
     return this.open;
   }
 
+  destroy(): void {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    this.stopTelemetryPolling();
+    this.open = false;
+    this.root.hidden = true;
+    this.root.remove();
+  }
+
   refresh(): void {
+    if (this.destroyed) return;
     const store = this.host.getStore();
     const profile = this.host.getProfile();
 
@@ -497,18 +758,101 @@ export class SettingsPanel {
       this.deleteButton.removeAttribute('title');
     }
 
-    this.modeSelect.value = profile.mode ?? 'overlay-only';
+    const mode = profile.mode ?? 'overlay-only';
+    this.modeSelect.value = mode;
+    if (mode === 'overlay-only') {
+      this.aimBanner.className = 'xah-banner xah-banner-warning';
+      this.aimBanner.innerHTML = OVERLAY_ONLY_BANNER_HTML;
+    } else {
+      this.aimBanner.className = 'xah-banner xah-banner-ok';
+      this.aimBanner.innerHTML = AIM_ENGINE_BANNER_HTML;
+    }
+
     this.unadjustedCheckbox.checked = profile.aim.disableUnadjustedMovement;
     this.hudVisibleCheckbox.checked = profile.hudVisible;
 
     for (const [key, field] of this.sliderInputs) {
-      const value = key === 'hudOpacity' ? profile.hudOpacity : profile.aim[key];
-      const safeValue = Number.isFinite(value)
-        ? Math.min(field.definition.max, Math.max(field.definition.min, value))
-        : field.definition.min;
+      const rawValue: number | undefined =
+        key === 'hudOpacity' ? profile.hudOpacity : profile.aim[key];
+      const fallback =
+        field.definition.fallback ?? field.definition.min;
+      const value =
+        typeof rawValue === 'number' && Number.isFinite(rawValue)
+          ? rawValue
+          : fallback;
+      const safeValue = Math.min(
+        field.definition.max,
+        Math.max(field.definition.min, value),
+      );
       field.input.value = String(safeValue);
       field.readout.textContent = field.definition.format(safeValue);
     }
+
+    if (this.open) this.updateTelemetry();
+  }
+
+  private startTelemetryPolling(): void {
+    this.stopTelemetryPolling();
+    this.updateTelemetry();
+    this.telemetryTimer = window.setInterval(() => {
+      if (this.open && !this.destroyed) this.updateTelemetry();
+    }, TELEMETRY_POLL_MS);
+  }
+
+  private stopTelemetryPolling(): void {
+    if (this.telemetryTimer !== null) {
+      window.clearInterval(this.telemetryTimer);
+      this.telemetryTimer = null;
+    }
+  }
+
+  private updateTelemetry(): void {
+    if (this.destroyed) return;
+    const telemetry = this.host.getTelemetry();
+
+    const setText = (key: TelemetryKey, text: string): void => {
+      const element = this.telemetryElements.get(key);
+      if (element) element.textContent = text;
+    };
+    const setTone = (
+      key: TelemetryKey,
+      tone: 'good' | 'error',
+      active: boolean,
+    ): void => {
+      const element = this.telemetryElements.get(key);
+      if (!element) return;
+      const className =
+        tone === 'good' ? 'xah-telemetry-good' : 'xah-telemetry-error';
+      element.classList.toggle(className, active);
+    };
+
+    setText('mode', telemetry.mode);
+    setTone('mode', 'good', telemetry.mode === 'aim-engine');
+
+    setText(
+      'pointerLocked',
+      telemetry.pointerLocked ? 'Locked' : 'Unlocked',
+    );
+    setTone('pointerLocked', 'good', telemetry.pointerLocked);
+
+    setText('lockError', telemetry.lockError ? telemetry.lockError : 'None');
+    setTone('lockError', 'error', Boolean(telemetry.lockError));
+
+    setText('mouseEventsPerSec', String(Math.round(telemetry.mouseEventsPerSec)));
+    setText(
+      'rawDxDy',
+      `${formatMetric(telemetry.rawDx, 1)} / ${formatMetric(telemetry.rawDy, 1)}`,
+    );
+    setText(
+      'stickXy',
+      `${formatMetric(telemetry.stickX, 2)} / ${formatMetric(telemetry.stickY, 2)}`,
+    );
+
+    setText('gamepadInjected', telemetry.gamepadInjected ? 'Yes' : 'No');
+    setTone('gamepadInjected', 'good', telemetry.gamepadInjected);
+
+    setText('unadjustedBlocked', telemetry.unadjustedBlocked ? 'Yes' : 'No');
+    setTone('unadjustedBlocked', 'good', telemetry.unadjustedBlocked);
   }
 
   private bindEvents(): void {
@@ -528,6 +872,14 @@ export class SettingsPanel {
     });
 
     const actions: Record<string, () => void> = {
+      'clear-keys': () => {
+        this.host.clearAllKeys();
+        this.host.toast('Cleared all action and movement keys on the active profile.');
+      },
+      'fps-preset': () => {
+        this.host.loadFpsPreset();
+        this.host.toast('Loaded the FPS WASD preset on the active profile.');
+      },
       new: () => this.host.createProfile(),
       duplicate: () => this.host.duplicateProfile(),
       delete: () => this.host.deleteProfile(),

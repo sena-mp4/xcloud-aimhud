@@ -4,6 +4,7 @@ import {
 } from './core/gamepad-bridge';
 import {
   createDefaultProfile,
+  createFpsWasdPreset,
   deleteProfile as removeProfileFromStore,
   exportProfileJson as serializeProfile,
   generateProfileId,
@@ -16,7 +17,7 @@ import {
   upsertProfile,
   type ProfileStore,
 } from './core/profile-store';
-import type { GameProfile } from './core/types';
+import type { AimTelemetry, GameProfile } from './core/types';
 import { HudOverlay } from './hud/overlay';
 import { SettingsPanel, type SettingsPanelHost } from './hud/settings-panel';
 
@@ -91,15 +92,21 @@ function boot(): void {
     getStore: () => store,
     getProfile: () => activeProfile,
     updateProfile: (patch) => {
-      const aim = patch.aim ? { ...patch.aim } : activeProfile.aim;
+      const aim = patch.aim ? { ...patch.aim } : { ...activeProfile.aim };
       const badges = patch.badges
         ? patch.badges.map((badge) => ({ ...badge }))
         : activeProfile.badges;
+      const moveBindings = patch.moveBindings
+        ? { ...patch.moveBindings }
+        : activeProfile.moveBindings
+          ? { ...activeProfile.moveBindings }
+          : undefined;
       const nextProfile: GameProfile = {
         ...activeProfile,
         ...patch,
         aim,
         badges,
+        moveBindings,
       };
       commitStore(upsertProfile(store, nextProfile));
     },
@@ -124,6 +131,9 @@ function boot(): void {
         name: uniqueProfileName(`${activeProfile.name} Copy`),
         aim: { ...activeProfile.aim },
         badges: activeProfile.badges.map((badge) => ({ ...badge })),
+        moveBindings: activeProfile.moveBindings
+          ? { ...activeProfile.moveBindings }
+          : undefined,
       };
       const next = setActiveProfile(upsertProfile(store, clone), clone.id);
       commitStore(next);
@@ -141,6 +151,26 @@ function boot(): void {
       });
       host.updateProfile({ badges });
     },
+    clearAllKeys: () => {
+      const badges = activeProfile.badges.map((badge) => ({
+        ...badge,
+        keyCode: '',
+        label: '---',
+      }));
+      host.updateProfile({
+        badges,
+        moveBindings: { up: '', down: '', left: '', right: '' },
+      });
+    },
+    loadFpsPreset: () => {
+      const preset = createFpsWasdPreset();
+      host.updateProfile({
+        badges: preset.badges.map((badge) => ({ ...badge })),
+        moveBindings: preset.moveBindings
+          ? { ...preset.moveBindings }
+          : { up: '', down: '', left: '', right: '' },
+      });
+    },
     selectProfile: (profileId) => {
       commitStore(setActiveProfile(store, profileId));
     },
@@ -157,6 +187,23 @@ function boot(): void {
       );
       commitStore(next);
       return true;
+    },
+    getTelemetry: () => {
+      const telemetry: AimTelemetry = bridge
+        ? bridge.getTelemetry()
+        : {
+            mode: activeProfile.mode ?? 'overlay-only',
+            pointerLocked: false,
+            lockError: null,
+            mouseEventsPerSec: 0,
+            rawDx: 0,
+            rawDy: 0,
+            stickX: 0,
+            stickY: 0,
+            gamepadInjected: false,
+            unadjustedBlocked: false,
+          };
+      return telemetry;
     },
     toast: (message) => {
       overlay?.showToast(message);
@@ -219,7 +266,7 @@ function boot(): void {
       event.stopImmediatePropagation();
       if ((activeProfile.mode ?? 'overlay-only') !== 'aim-engine') {
         overlay?.showToast(
-          'Aim engine is off. Switch to "Virtual Aim Engine" in Settings (F10) to use Pointer Lock.',
+          'Aim engine is off. Press F8 to turn off Better xCloud Mouse & Keyboard, choose Virtual Aim Engine in Settings (F10), then press F7.',
         );
         return;
       }
@@ -246,7 +293,7 @@ function boot(): void {
       const editing = overlay.toggleEditMode();
       overlay.showToast(
         editing
-          ? 'Edit mode: drag badges to move · click a badge to rebind · Esc cancels.'
+          ? 'Edit mode: drag badges to move · click a badge or L-Stick move slot to rebind · Esc cancels.'
           : 'Edit mode off.',
       );
       return;
@@ -276,6 +323,7 @@ function boot(): void {
     getMode: () => activeProfile.mode ?? 'overlay-only',
     getAimConfig: () => activeProfile.aim,
     getBindings: () => activeProfile.badges,
+    getMoveBindings: () => activeProfile.moveBindings,
     onActiveKeysChange: (keys) => {
       overlay?.setActiveKeys(keys);
     },

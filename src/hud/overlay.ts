@@ -3,6 +3,7 @@ import {
   HUD_HOST_ID,
   type GameProfile,
   type KeyBadgeMapping,
+  type MoveBindings,
   type XboxButton,
 } from '../core/types';
 
@@ -38,6 +39,24 @@ const ICON_BUTTONS = new Set<XboxButton>([
   'DpadRight',
 ]);
 const TINY_BUTTONS = new Set<XboxButton>(['View', 'Menu']);
+
+type MoveDirection = keyof MoveBindings;
+type RebindTarget =
+  | { kind: 'button'; button: XboxButton }
+  | { kind: 'move'; direction: MoveDirection };
+
+const MOVE_DIRECTIONS: readonly MoveDirection[] = [
+  'up',
+  'down',
+  'left',
+  'right',
+];
+const MOVE_DIRECTION_GLYPHS: Record<MoveDirection, string> = {
+  up: '▲',
+  down: '▼',
+  left: '◀',
+  right: '▶',
+};
 
 const OVERLAY_CSS = `
 :host {
@@ -255,6 +274,129 @@ const OVERLAY_CSS = `
   white-space: normal;
   pointer-events: none;
 }
+.move-cluster {
+  position: absolute;
+  left: 37%;
+  top: 78%;
+  transform: translate(-50%, -50%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  pointer-events: none;
+}
+.move-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: rgba(8, 12, 20, 0.78);
+  color: #cbd5e1;
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  line-height: 1.2;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+.move-ls-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: #f1f5f9;
+  color: #0b1220;
+  font-size: 8px;
+  letter-spacing: 0.02em;
+}
+.move-pad {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(48px, auto));
+  grid-template-rows: repeat(3, 26px);
+  gap: 4px;
+  align-items: center;
+  justify-items: center;
+}
+.move-slot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  width: 100%;
+  height: 26px;
+  padding: 0 7px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.3);
+  background: rgba(8, 12, 20, 0.84);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.12);
+  color: #f8fafc;
+  white-space: nowrap;
+  line-height: 1;
+  pointer-events: none;
+  transition: background-color 70ms ease, border-color 70ms ease, box-shadow 70ms ease;
+}
+.move-slot[data-move="up"] { grid-area: 1 / 2; }
+.move-slot[data-move="left"] { grid-area: 2 / 1; }
+.move-slot[data-move="right"] { grid-area: 2 / 3; }
+.move-slot[data-move="down"] { grid-area: 3 / 2; }
+.move-center {
+  grid-area: 2 / 2;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(8, 12, 20, 0.55);
+  color: #94a3b8;
+  font-size: 8px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+}
+.move-dir {
+  color: #94a3b8;
+  font-size: 9px;
+  line-height: 1;
+}
+.move-slot .key {
+  max-width: 86px;
+  font-size: 11px;
+}
+.move-slot.blank .key {
+  color: #64748b;
+  letter-spacing: 0.06em;
+}
+.move-slot.active {
+  background: rgba(29, 78, 216, 0.95);
+  border-color: #ffffff;
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.4), 0 0 16px rgba(96, 165, 250, 0.85);
+}
+.move-slot.active .move-dir,
+.move-slot.active .key {
+  color: #ffffff;
+}
+.badges.editing .move-slot {
+  pointer-events: auto;
+  cursor: pointer;
+}
+.badges.editing .move-slot:hover {
+  border-color: rgba(255, 255, 255, 0.82);
+  background: rgba(15, 23, 42, 0.94);
+}
+.move-slot.listening {
+  border-color: #facc15;
+  background: rgba(30, 27, 10, 0.95);
+  box-shadow: 0 0 0 2px rgba(250, 204, 21, 0.55), 0 0 18px rgba(250, 204, 21, 0.55);
+}
+.move-slot.listening .key {
+  color: #fde68a;
+}
 `;
 
 function clamp(value: number, min: number, max: number): number {
@@ -266,10 +408,17 @@ function roundPercent(value: number): number {
 }
 
 function cloneProfile(profile: GameProfile): GameProfile {
+  const moveBindings = profile.moveBindings;
   return {
     ...profile,
     aim: { ...profile.aim },
     badges: profile.badges.map((badge) => ({ ...badge })),
+    moveBindings: {
+      up: moveBindings?.up ?? '',
+      down: moveBindings?.down ?? '',
+      left: moveBindings?.left ?? '',
+      right: moveBindings?.right ?? '',
+    },
   };
 }
 
@@ -322,6 +471,7 @@ export class HudOverlay {
   private readonly activeKeys = new Set<string>();
   private readonly activeButtons = new Set<XboxButton>();
   private readonly badgeElements = new Map<XboxButton, HTMLDivElement>();
+  private readonly moveSlotElements = new Map<MoveDirection, HTMLDivElement>();
 
   private rootElement!: HTMLDivElement;
   private badgesContainer!: HTMLDivElement;
@@ -330,7 +480,7 @@ export class HudOverlay {
   private toastElement!: HTMLDivElement;
   private toastTimer: number | null = null;
 
-  private rebindingButton: XboxButton | null = null;
+  private rebindTarget: RebindTarget | null = null;
   private rebindKeyHandler: ((event: KeyboardEvent) => void) | null = null;
   private rebindMouseHandler: ((event: MouseEvent) => void) | null = null;
   private rebindContextHandler: ((event: MouseEvent) => void) | null = null;
@@ -427,7 +577,7 @@ export class HudOverlay {
   }
 
   isRebinding(): boolean {
-    return this.rebindingButton !== null;
+    return this.rebindTarget !== null;
   }
 
   setEditMode(editing: boolean): void {
@@ -552,9 +702,20 @@ export class HudOverlay {
     this.rootElement.dataset.editing = String(this.editing);
   }
 
+  private getMoveBindings(): MoveBindings {
+    const moveBindings = this.profile.moveBindings;
+    return {
+      up: moveBindings?.up ?? '',
+      down: moveBindings?.down ?? '',
+      left: moveBindings?.left ?? '',
+      right: moveBindings?.right ?? '',
+    };
+  }
+
   private renderBadges(): void {
     this.badgesContainer.replaceChildren();
     this.badgeElements.clear();
+    this.moveSlotElements.clear();
 
     for (const mapping of this.profile.badges) {
       const badge = document.createElement('div');
@@ -564,7 +725,9 @@ export class HudOverlay {
       badge.style.left = `${clamp(mapping.x, 0, 100)}%`;
       badge.style.top = `${clamp(mapping.y, 0, 100)}%`;
 
-      const isListening = this.rebindingButton === mapping.button;
+      const isListening =
+        this.rebindTarget?.kind === 'button' &&
+        this.rebindTarget.button === mapping.button;
       if (isListening) badge.classList.add('listening');
       if (this.draggingButton === mapping.button) badge.classList.add('dragging');
       if (this.editing) {
@@ -595,7 +758,78 @@ export class HudOverlay {
       this.badgesContainer.appendChild(badge);
     }
 
+    this.renderMoveCluster();
     this.updateHighlights();
+  }
+
+  private renderMoveCluster(): void {
+    const moveBindings = this.getMoveBindings();
+    const cluster = document.createElement('div');
+    cluster.className = 'move-cluster';
+
+    const title = document.createElement('div');
+    title.className = 'move-title';
+    const stickPill = document.createElement('span');
+    stickPill.className = 'move-ls-pill';
+    stickPill.textContent = 'LS';
+    const titleText = document.createElement('span');
+    titleText.textContent = 'L-Stick / Move';
+    title.append(stickPill, titleText);
+
+    const pad = document.createElement('div');
+    pad.className = 'move-pad';
+
+    const center = document.createElement('div');
+    center.className = 'move-center';
+    center.textContent = 'L';
+
+    pad.appendChild(center);
+
+    for (const direction of MOVE_DIRECTIONS) {
+      const code = moveBindings[direction];
+      const isListening =
+        this.rebindTarget?.kind === 'move' &&
+        this.rebindTarget.direction === direction;
+
+      const slot = document.createElement('div');
+      slot.className = 'move-slot';
+      slot.dataset.move = direction;
+      slot.dataset.keyCode = code;
+      if (code === '') slot.classList.add('blank');
+      if (isListening) slot.classList.add('listening');
+      if (this.editing) {
+        slot.title = isListening
+          ? 'Press a key · Esc cancels'
+          : 'Click to rebind movement key';
+      }
+
+      const directionGlyph = document.createElement('span');
+      directionGlyph.className = 'move-dir';
+      directionGlyph.textContent = MOVE_DIRECTION_GLYPHS[direction];
+
+      const keyLabel = document.createElement('span');
+      keyLabel.className = 'key';
+      keyLabel.textContent = isListening
+        ? 'Press key...'
+        : code === ''
+          ? '---'
+          : bindingLabel(code);
+
+      slot.append(directionGlyph, keyLabel);
+      slot.addEventListener('click', (event) => {
+        if (!this.editing) return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (this.rebindTarget !== null) return;
+        this.startRebinding({ kind: 'move', direction });
+      });
+
+      this.moveSlotElements.set(direction, slot);
+      pad.appendChild(slot);
+    }
+
+    cluster.append(title, pad);
+    this.badgesContainer.appendChild(cluster);
   }
 
   private updateHighlights(): void {
@@ -605,7 +839,14 @@ export class HudOverlay {
       );
       const isActive =
         this.activeButtons.has(button) ||
-        (mapping ? this.activeKeys.has(mapping.keyCode) : false);
+        (mapping ? mapping.keyCode !== '' && this.activeKeys.has(mapping.keyCode) : false);
+      element.classList.toggle('active', isActive);
+    }
+
+    const moveBindings = this.getMoveBindings();
+    for (const [direction, element] of this.moveSlotElements) {
+      const code = moveBindings[direction];
+      const isActive = code !== '' && this.activeKeys.has(code);
       element.classList.toggle('active', isActive);
     }
   }
@@ -616,7 +857,7 @@ export class HudOverlay {
     badge: HTMLDivElement,
   ): void {
     if (!this.editing || event.button !== 0) return;
-    if (this.rebindingButton !== null) return;
+    if (this.rebindTarget !== null) return;
 
     event.preventDefault();
     event.stopPropagation();
@@ -694,7 +935,7 @@ export class HudOverlay {
       if (moved) {
         this.emitProfileChange();
       } else {
-        this.startRebinding(button);
+        this.startRebinding({ kind: 'button', button });
       }
     };
 
@@ -709,10 +950,10 @@ export class HudOverlay {
     badge.addEventListener('pointercancel', onCancel);
   }
 
-  private startRebinding(button: XboxButton): void {
+  private startRebinding(target: RebindTarget): void {
     if (!this.editing) return;
     this.removeRebindListeners();
-    this.rebindingButton = button;
+    this.rebindTarget = target;
     this.renderBadges();
 
     this.rebindKeyHandler = (event: KeyboardEvent) => {
@@ -726,16 +967,18 @@ export class HudOverlay {
       event.preventDefault();
       event.stopImmediatePropagation();
       if (!event.code) return;
-      this.applyRebind(button, event.code);
+      this.applyRebind(target, event.code);
     };
 
-    this.rebindMouseHandler = (event: MouseEvent) => {
-      const code = mouseCodeForButton(event.button);
-      if (!code) return;
-      event.preventDefault();
-      event.stopImmediatePropagation();
-      this.applyRebind(button, code);
-    };
+    if (target.kind === 'button') {
+      this.rebindMouseHandler = (event: MouseEvent) => {
+        const code = mouseCodeForButton(event.button);
+        if (!code) return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        this.applyRebind(target, code);
+      };
+    }
 
     this.rebindContextHandler = (event: MouseEvent) => {
       event.preventDefault();
@@ -743,31 +986,45 @@ export class HudOverlay {
     };
 
     window.addEventListener('keydown', this.rebindKeyHandler, true);
-    window.addEventListener('mousedown', this.rebindMouseHandler, true);
+    if (this.rebindMouseHandler) {
+      window.addEventListener('mousedown', this.rebindMouseHandler, true);
+    }
     window.addEventListener('contextmenu', this.rebindContextHandler, true);
   }
 
-  private applyRebind(button: XboxButton, code: string): void {
-    const mapping = this.profile.badges.find(
-      (badge) => badge.button === button,
-    );
+  private applyRebind(target: RebindTarget, code: string): void {
     this.removeRebindListeners();
-    this.rebindingButton = null;
-    if (!mapping) {
+    this.rebindTarget = null;
+
+    if (target.kind === 'button') {
+      const mapping = this.profile.badges.find(
+        (badge) => badge.button === target.button,
+      );
+      if (!mapping) {
+        this.renderBadges();
+        return;
+      }
+      mapping.keyCode = code;
+      mapping.label = bindingLabel(code);
       this.renderBadges();
+      this.emitProfileChange();
       return;
     }
-    mapping.keyCode = code;
-    mapping.label = bindingLabel(code);
+
+    const moveBindings = this.getMoveBindings();
+    this.profile.moveBindings = {
+      ...moveBindings,
+      [target.direction]: code,
+    };
     this.renderBadges();
     this.emitProfileChange();
   }
 
   private cancelRebinding(shouldRender = true): void {
     const hadRebinding =
-      this.rebindingButton !== null || this.rebindKeyHandler !== null;
+      this.rebindTarget !== null || this.rebindKeyHandler !== null;
     this.removeRebindListeners();
-    this.rebindingButton = null;
+    this.rebindTarget = null;
     if (hadRebinding && shouldRender) this.renderBadges();
   }
 

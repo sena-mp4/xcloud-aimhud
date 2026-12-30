@@ -1,8 +1,10 @@
 import {
+  AIM_PRESETS,
   PROFILE_LIMITS,
   type ProfileStore,
 } from '../core/profile-store';
 import type {
+  AimPresetId,
   AimTelemetry,
   EngineMode,
   GameProfile,
@@ -18,6 +20,7 @@ export interface SettingsPanelHost {
   resetBadgePositions(): void;
   clearAllKeys(): void;
   loadFpsPreset(): void;
+  applyAimPreset(presetId: AimPresetId): void;
   selectProfile(profileId: string): void;
   exportProfileJson(): string;
   importProfileJson(text: string): boolean;
@@ -36,7 +39,7 @@ type AimNumericKey =
   | 'smoothing'
   | 'holdMs';
 
-type SliderKey = AimNumericKey | 'hudOpacity';
+type SliderKey = AimNumericKey | 'hudOpacity' | 'turnSpeed';
 
 type TelemetryKey =
   | 'mode'
@@ -52,6 +55,7 @@ interface SliderDefinition {
   key: SliderKey;
   id: string;
   label: string;
+  group: 'basic' | 'advanced' | 'hud';
   min: number;
   max: number;
   step: number;
@@ -61,6 +65,10 @@ interface SliderDefinition {
 }
 
 const TELEMETRY_POLL_MS = 100;
+const DEFAULT_TURN_SPEED = 1.8;
+const DEFAULT_SENSITIVITY_RATIO = 1.6 / 1.8;
+const DEFAULT_SMOOTHING = 0.1;
+const DEFAULT_HOLD_MS = 32;
 
 const formatDecimal = (value: number): string => value.toFixed(2);
 const formatInteger = (value: number): string => String(Math.round(value));
@@ -87,49 +95,89 @@ const AIM_ENGINE_BANNER_HTML = `
 
 const SLIDER_DEFINITIONS: readonly SliderDefinition[] = [
   {
+    key: 'turnSpeed',
+    id: 'xah-turn-speed',
+    label: 'Turn Speed',
+    group: 'basic',
+    ...PROFILE_LIMITS.sensitivity,
+    step: 0.05,
+    format: formatDecimal,
+    fallback: DEFAULT_TURN_SPEED,
+    description:
+      'Left/right and up/down turning speed together. Higher = faster turn; lower = slower, more precise aim.',
+  },
+  {
+    key: 'adsMultiplier',
+    id: 'xah-ads-multiplier',
+    label: 'Aim Zoom Slowdown',
+    group: 'basic',
+    ...PROFILE_LIMITS.adsMultiplier,
+    step: 0.05,
+    format: formatDecimal,
+    description:
+      'How much slower aiming gets while you hold aim (LT / right mouse). Lower = steadier zoomed aim; higher = faster zoomed aim.',
+  },
+  {
+    key: 'antiDeadzone',
+    id: 'xah-anti-deadzone',
+    label: 'Stuck-Camera Fix',
+    group: 'basic',
+    ...PROFILE_LIMITS.antiDeadzone,
+    step: 0.01,
+    format: formatDecimal,
+    description:
+      'Minimum push sent to the game so slow mouse moves still turn the camera. Raise if slow movement does nothing; lower if the camera jumps.',
+  },
+  {
+    key: 'smoothing',
+    id: 'xah-smoothing',
+    label: 'Smoothness',
+    group: 'basic',
+    ...PROFILE_LIMITS.smoothing,
+    step: 0.05,
+    format: formatDecimal,
+    fallback: DEFAULT_SMOOTHING,
+    description:
+      'Blends mouse frames for a steadier camera. Higher = smoother feel with a little more lag; 0 = instant raw feel.',
+  },
+  {
+    key: 'hudOpacity',
+    id: 'xah-hud-opacity',
+    label: 'HUD opacity',
+    group: 'hud',
+    ...PROFILE_LIMITS.hudOpacity,
+    step: 0.01,
+    format: formatDecimal,
+    description:
+      'Fades the on-screen key labels. Higher = clearer; lower = more see-through.',
+  },
+  {
     key: 'sensitivityX',
     id: 'xah-sensitivity-x',
     label: 'Sensitivity X',
+    group: 'advanced',
     ...PROFILE_LIMITS.sensitivity,
     step: 0.05,
     format: formatDecimal,
     description:
-      'Left/right turning speed. Higher = faster turn; lower = slower, more precise turn.',
+      'Left/right turning speed by itself. Higher = faster turn; lower = slower, more precise turn.',
   },
   {
     key: 'sensitivityY',
     id: 'xah-sensitivity-y',
     label: 'Sensitivity Y',
+    group: 'advanced',
     ...PROFILE_LIMITS.sensitivity,
     step: 0.05,
     format: formatDecimal,
     description:
-      'Up/down look speed. Higher = faster look; lower = steadier vertical aim.',
-  },
-  {
-    key: 'adsMultiplier',
-    id: 'xah-ads-multiplier',
-    label: 'ADS Multiplier',
-    ...PROFILE_LIMITS.adsMultiplier,
-    step: 0.05,
-    format: formatDecimal,
-    description:
-      'Aim speed while holding aim (LT / right mouse). Lower = steadier aim; higher = faster aim while zoomed.',
-  },
-  {
-    key: 'antiDeadzone',
-    id: 'xah-anti-deadzone',
-    label: 'Anti-deadzone',
-    ...PROFILE_LIMITS.antiDeadzone,
-    step: 0.01,
-    format: formatDecimal,
-    description:
-      'Minimum push sent to the game so tiny mouse moves are not ignored. Raise if slow movement does nothing; lower if the camera jumps.',
+      'Up/down look speed by itself. Higher = faster look; lower = steadier vertical aim.',
   },
   {
     key: 'noiseGate',
     id: 'xah-noise-gate',
     label: 'Noise gate',
+    group: 'advanced',
     ...PROFILE_LIMITS.noiseGate,
     step: 0.05,
     format: formatDecimal,
@@ -140,6 +188,7 @@ const SLIDER_DEFINITIONS: readonly SliderDefinition[] = [
     key: 'responseCurve',
     id: 'xah-response-curve',
     label: 'Response curve',
+    group: 'advanced',
     ...PROFILE_LIMITS.responseCurve,
     step: 0.05,
     format: formatDecimal,
@@ -150,6 +199,7 @@ const SLIDER_DEFINITIONS: readonly SliderDefinition[] = [
     key: 'maxDelta',
     id: 'xah-max-delta',
     label: 'Max delta',
+    group: 'advanced',
     ...PROFILE_LIMITS.maxDelta,
     step: 1,
     format: formatInteger,
@@ -157,36 +207,16 @@ const SLIDER_DEFINITIONS: readonly SliderDefinition[] = [
       'Fastest mouse flick mapped to full stick speed. Lower = reaches full turn speed sooner; higher = needs bigger swipes.',
   },
   {
-    key: 'smoothing',
-    id: 'xah-smoothing',
-    label: 'Smoothing',
-    ...PROFILE_LIMITS.smoothing,
-    step: 0.05,
-    format: formatDecimal,
-    fallback: 0.25,
-    description:
-      'Blends mouse frames for a steadier camera. Higher = smoother feel with a little more lag; 0 = instant raw feel.',
-  },
-  {
     key: 'holdMs',
     id: 'xah-hold-ms',
     label: 'Hold time (ms)',
+    group: 'advanced',
     ...PROFILE_LIMITS.holdMs,
     step: 2,
     format: formatMilliseconds,
-    fallback: 24,
+    fallback: DEFAULT_HOLD_MS,
     description:
       'How long the last aim push lingers between mouse updates so movement does not stutter back to zero. Raise slightly if aiming feels choppy; lower if it keeps drifting after you stop.',
-  },
-  {
-    key: 'hudOpacity',
-    id: 'xah-hud-opacity',
-    label: 'HUD opacity',
-    ...PROFILE_LIMITS.hudOpacity,
-    step: 0.01,
-    format: formatDecimal,
-    description:
-      'Fades the on-screen key labels. Higher = clearer; lower = more see-through.',
   },
 ];
 
@@ -275,6 +305,14 @@ const PANEL_CSS = `
   font-size: 11px;
   font-weight: 800;
   letter-spacing: 0.07em;
+  text-transform: uppercase;
+}
+.xah-subsection-title {
+  margin: 12px 0 6px;
+  color: #e2e8f0;
+  font-size: 10.5px;
+  font-weight: 800;
+  letter-spacing: 0.05em;
   text-transform: uppercase;
 }
 .xah-label {
@@ -397,8 +435,107 @@ const PANEL_CSS = `
   accent-color: #38bdf8;
   cursor: pointer;
 }
+.xah-advanced {
+  padding: 0 9px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.025);
+}
+.xah-advanced > summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 0;
+  color: #cbd5e1;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.05em;
+  line-height: 1.25;
+  text-transform: uppercase;
+  list-style: none;
+  cursor: pointer;
+  user-select: none;
+}
+.xah-advanced > summary::-webkit-details-marker {
+  display: none;
+}
+.xah-advanced > summary::before {
+  display: inline-block;
+  content: '\\25B8';
+  color: #38bdf8;
+  font-size: 10px;
+  line-height: 1;
+  transition: transform 120ms ease;
+}
+.xah-advanced[open] > summary::before {
+  transform: rotate(90deg);
+}
+.xah-advanced > summary:focus-visible {
+  outline: 2px solid #38bdf8;
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+.xah-advanced-body {
+  padding: 9px 0 10px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+.xah-preset-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 6px;
+  margin-top: 6px;
+}
+.xah-preset-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  width: 100%;
+  padding: 7px 8px;
+  border-radius: 7px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.05);
+  color: #e2e8f0;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.xah-preset-btn:hover {
+  background: rgba(255, 255, 255, 0.11);
+  border-color: rgba(255, 255, 255, 0.3);
+}
+.xah-preset-btn:focus-visible {
+  outline: 2px solid #38bdf8;
+  outline-offset: 1px;
+}
+.xah-preset-btn.active {
+  border-color: #38bdf8;
+  background: rgba(14, 116, 144, 0.38);
+  box-shadow: inset 0 0 0 1px rgba(56, 189, 248, 0.35);
+}
+.xah-preset-label {
+  color: #f1f5f9;
+  font-size: 11.5px;
+  font-weight: 800;
+  line-height: 1.3;
+}
+.xah-preset-btn.active .xah-preset-label {
+  color: #e0f2fe;
+}
+.xah-preset-desc {
+  color: #94a3b8;
+  font-size: 10px;
+  line-height: 1.35;
+}
+.xah-preset-btn.active .xah-preset-desc {
+  color: #bae6fd;
+}
+.xah-preset-status {
+  color: #7dd3fc;
+  font-weight: 700;
+}
 .xah-banner {
-  margin-bottom: 11px;
+  margin: 8px 0 11px;
   padding: 9px 10px;
   border-radius: 8px;
   border: 1px solid;
@@ -463,6 +600,28 @@ const PANEL_CSS = `
   font-size: 10px;
   font-weight: 800;
   line-height: 1;
+}
+.xah-telemetry-summary {
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.035);
+  color: #cbd5e1;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.35;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+}
+.xah-diagnostics-details {
+  margin-top: 7px;
+}
+.xah-diagnostics-details .xah-telemetry {
+  padding: 0;
+  border: none;
+  background: transparent;
 }
 .xah-telemetry {
   margin: 0;
@@ -535,6 +694,14 @@ function formatMetric(value: number, digits: number): string {
   return Number.isFinite(value) ? value.toFixed(digits) : (0).toFixed(digits);
 }
 
+function nearlyEqual(left: number, right: number): boolean {
+  return (
+    Number.isFinite(left) &&
+    Number.isFinite(right) &&
+    Math.abs(left - right) < 1e-6
+  );
+}
+
 function sanitizeFileName(name: string): string {
   const cleaned = name
     .trim()
@@ -554,10 +721,13 @@ export class SettingsPanel {
   private readonly unadjustedCheckbox: HTMLInputElement;
   private readonly fileInput: HTMLInputElement;
   private readonly aimBanner: HTMLDivElement;
+  private readonly presetStatus: HTMLDivElement;
+  private readonly telemetrySummary: HTMLDivElement;
   private readonly sliderInputs = new Map<
     SliderKey,
     { input: HTMLInputElement; readout: HTMLOutputElement; definition: SliderDefinition }
   >();
+  private readonly presetButtons = new Map<AimPresetId, HTMLButtonElement>();
   private readonly telemetryElements = new Map<TelemetryKey, HTMLElement>();
   private optionsSignature = '';
   private open = false;
@@ -577,18 +747,21 @@ export class SettingsPanel {
     this.root.setAttribute('role', 'dialog');
     this.root.setAttribute('aria-label', 'xCloud AimHUD calibration');
 
-    const aimSliders = SLIDER_DEFINITIONS.filter(
-      (definition) => definition.key !== 'hudOpacity',
+    const basicSliders = SLIDER_DEFINITIONS.filter(
+      (definition) => definition.group === 'basic',
+    );
+    const advancedSliders = SLIDER_DEFINITIONS.filter(
+      (definition) => definition.group === 'advanced',
     );
     const opacitySlider = SLIDER_DEFINITIONS.find(
-      (definition) => definition.key === 'hudOpacity',
+      (definition) => definition.group === 'hud',
     );
 
     this.root.innerHTML = `
       <div class="xah-header">
         <div>
           <div class="xah-title">xCloud AimHUD</div>
-          <div class="xah-subtitle">Profiles, input mode &amp; aim calibration</div>
+          <div class="xah-subtitle">Aim feel, profiles &amp; diagnostics</div>
         </div>
         <button class="xah-close" type="button" title="Close (F10)" aria-label="Close settings">&times;</button>
       </div>
@@ -611,48 +784,65 @@ export class SettingsPanel {
       </section>
 
       <section class="xah-section">
+        <div class="xah-section-title">Basic</div>
         <label class="xah-label" for="xah-mode">Engine mode</label>
         <select id="xah-mode" class="xah-select">
           <option value="overlay-only">Overlay + Pointer Lock Fix</option>
           <option value="aim-engine">Virtual Aim Engine</option>
         </select>
         <p class="xah-help">${MODE_EXPLANATION}</p>
-      </section>
-
-      <section class="xah-section">
-        <div class="xah-section-title">Aim Calibration</div>
         <div id="xah-aim-banner" class="xah-banner" role="status"></div>
-        ${aimSliders.map(sliderFieldHtml).join('')}
-      </section>
 
-      <section class="xah-section">
-        <div class="xah-section-title">Live Aim Telemetry</div>
-        <dl class="xah-telemetry">
-          ${telemetryRowHtml('mode', 'Mode')}
-          ${telemetryRowHtml('pointerLocked', 'Pointer Lock')}
-          ${telemetryRowHtml('lockError', 'Lock error')}
-          ${telemetryRowHtml('mouseEventsPerSec', 'Mouse events/s')}
-          ${telemetryRowHtml('rawDxDy', 'Raw dx / dy')}
-          ${telemetryRowHtml('stickXy', 'Stick X / Y')}
-          ${telemetryRowHtml('gamepadInjected', 'Virtual gamepad injected')}
-          ${telemetryRowHtml('unadjustedBlocked', 'unadjustedMovement stripped')}
-        </dl>
-        <div class="xah-note">Updates 10 times per second only while this panel is open.</div>
-      </section>
+        <div class="xah-subsection-title">Aim Feel Preset</div>
+        <div id="xah-preset-grid" class="xah-preset-grid"></div>
+        <p class="xah-help">Changes mouse aim feel only. Your mapped keys stay untouched.</p>
+        <div id="xah-preset-status" class="xah-help xah-preset-status">Active feel: -</div>
 
-      <section class="xah-section">
-        <div class="xah-section-title">Display &amp; Compatibility</div>
+        <div class="xah-subsection-title">Basic Aim Sliders</div>
+        ${basicSliders.map(sliderFieldHtml).join('')}
+
+        <div class="xah-subsection-title">HUD</div>
         ${opacitySlider ? sliderFieldHtml(opacitySlider) : ''}
-        <label class="xah-check">
-          <input id="xah-disable-unadjusted" type="checkbox" />
-          <span>Disable unadjustedMovement</span>
-        </label>
-        <p class="xah-help xah-help-indented">Turns off Chromium's raw-input Pointer Lock option when Edge or Windows makes the mouse jitter or fail to lock.</p>
         <label class="xah-check">
           <input id="xah-hud-visible" type="checkbox" />
           <span>HUD visible</span>
         </label>
         <p class="xah-help xah-help-indented">Shows or hides the on-screen key labels. Same as pressing Alt+H.</p>
+      </section>
+
+      <section class="xah-section">
+        <details class="xah-advanced">
+          <summary>Advanced Settings</summary>
+          <div class="xah-advanced-body">
+            ${advancedSliders.map(sliderFieldHtml).join('')}
+            <label class="xah-check">
+              <input id="xah-disable-unadjusted" type="checkbox" />
+              <span>Disable unadjustedMovement</span>
+            </label>
+            <p class="xah-help xah-help-indented">Turns off Chromium's raw-input Pointer Lock option when Edge or Windows makes the mouse jitter or fail to lock.</p>
+          </div>
+        </details>
+      </section>
+
+      <section class="xah-section">
+        <div class="xah-section-title">Live Aim Diagnostics</div>
+        <div id="xah-telemetry-summary" class="xah-telemetry-summary" aria-live="polite">Mode: overlay-only · Lock: Unlocked · 0 ev/s · Stick: 0.00 / 0.00</div>
+        <details class="xah-advanced xah-diagnostics-details">
+          <summary>Full diagnostics</summary>
+          <div class="xah-advanced-body">
+            <dl class="xah-telemetry">
+              ${telemetryRowHtml('mode', 'Mode')}
+              ${telemetryRowHtml('pointerLocked', 'Pointer Lock')}
+              ${telemetryRowHtml('lockError', 'Lock error')}
+              ${telemetryRowHtml('mouseEventsPerSec', 'Mouse events/s')}
+              ${telemetryRowHtml('rawDxDy', 'Raw dx / dy')}
+              ${telemetryRowHtml('stickXy', 'Stick X / Y')}
+              ${telemetryRowHtml('gamepadInjected', 'Virtual gamepad injected')}
+              ${telemetryRowHtml('unadjustedBlocked', 'unadjustedMovement stripped')}
+            </dl>
+          </div>
+        </details>
+        <div class="xah-note">Updates 10 times per second only while this panel is open.</div>
       </section>
     `;
 
@@ -677,6 +867,12 @@ export class SettingsPanel {
     this.aimBanner = this.root.querySelector(
       '#xah-aim-banner',
     ) as HTMLDivElement;
+    this.presetStatus = this.root.querySelector(
+      '#xah-preset-status',
+    ) as HTMLDivElement;
+    this.telemetrySummary = this.root.querySelector(
+      '#xah-telemetry-summary',
+    ) as HTMLDivElement;
 
     for (const definition of SLIDER_DEFINITIONS) {
       const input = this.root.querySelector(
@@ -695,6 +891,7 @@ export class SettingsPanel {
       if (key) this.telemetryElements.set(key, element);
     }
 
+    this.buildPresetButtons();
     this.bindEvents();
     this.refresh();
   }
@@ -772,10 +969,15 @@ export class SettingsPanel {
     this.hudVisibleCheckbox.checked = profile.hudVisible;
 
     for (const [key, field] of this.sliderInputs) {
-      const rawValue: number | undefined =
-        key === 'hudOpacity' ? profile.hudOpacity : profile.aim[key];
-      const fallback =
-        field.definition.fallback ?? field.definition.min;
+      let rawValue: number | undefined;
+      if (key === 'hudOpacity') {
+        rawValue = profile.hudOpacity;
+      } else if (key === 'turnSpeed') {
+        rawValue = profile.aim.sensitivityX;
+      } else {
+        rawValue = profile.aim[key];
+      }
+      const fallback = field.definition.fallback ?? field.definition.min;
       const value =
         typeof rawValue === 'number' && Number.isFinite(rawValue)
           ? rawValue
@@ -788,7 +990,76 @@ export class SettingsPanel {
       field.readout.textContent = field.definition.format(safeValue);
     }
 
+    const activePresetId = this.detectActivePreset(profile);
+    for (const [id, button] of this.presetButtons) {
+      const isActive = id === activePresetId;
+      button.classList.toggle('active', isActive);
+      button.setAttribute('aria-pressed', String(isActive));
+    }
+    const activePreset = activePresetId
+      ? AIM_PRESETS.find((preset) => preset.id === activePresetId)
+      : null;
+    this.presetStatus.textContent = activePreset
+      ? `Active feel: ${activePreset.label}`
+      : 'Active feel: Custom (manual tuning)';
+
     if (this.open) this.updateTelemetry();
+  }
+
+  private buildPresetButtons(): void {
+    const grid = this.root.querySelector(
+      '#xah-preset-grid',
+    ) as HTMLDivElement;
+    for (const preset of AIM_PRESETS) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'xah-preset-btn';
+      button.dataset.presetId = preset.id;
+      button.title = preset.description;
+      button.setAttribute('aria-pressed', 'false');
+
+      const label = document.createElement('span');
+      label.className = 'xah-preset-label';
+      label.textContent = preset.label;
+
+      const description = document.createElement('span');
+      description.className = 'xah-preset-desc';
+      description.textContent = preset.description;
+
+      button.append(label, description);
+      button.addEventListener('click', () => {
+        this.host.applyAimPreset(preset.id);
+        this.host.toast(
+          `Aim feel preset applied: ${preset.label}. Mapped keys stay untouched.`,
+        );
+      });
+      this.presetButtons.set(preset.id, button);
+      grid.appendChild(button);
+    }
+  }
+
+  private detectActivePreset(profile: GameProfile): AimPresetId | null {
+    const aim = profile.aim;
+    const smoothing = aim.smoothing ?? DEFAULT_SMOOTHING;
+    const holdMs = aim.holdMs ?? DEFAULT_HOLD_MS;
+    for (const preset of AIM_PRESETS) {
+      const candidate = preset.aim;
+      const matches =
+        nearlyEqual(aim.sensitivityX, candidate.sensitivityX) &&
+        nearlyEqual(aim.sensitivityY, candidate.sensitivityY) &&
+        nearlyEqual(aim.adsMultiplier, candidate.adsMultiplier) &&
+        nearlyEqual(aim.antiDeadzone, candidate.antiDeadzone) &&
+        nearlyEqual(aim.noiseGate, candidate.noiseGate) &&
+        nearlyEqual(aim.responseCurve, candidate.responseCurve) &&
+        nearlyEqual(aim.maxDelta, candidate.maxDelta) &&
+        nearlyEqual(
+          smoothing,
+          candidate.smoothing ?? DEFAULT_SMOOTHING,
+        ) &&
+        nearlyEqual(holdMs, candidate.holdMs ?? DEFAULT_HOLD_MS);
+      if (matches) return preset.id;
+    }
+    return null;
   }
 
   private startTelemetryPolling(): void {
@@ -826,13 +1097,15 @@ export class SettingsPanel {
       element.classList.toggle(className, active);
     };
 
+    const lockLabel = telemetry.pointerLocked ? 'Locked' : 'Unlocked';
+    const summary = `Mode: ${telemetry.mode} · Lock: ${lockLabel} · ${Math.round(telemetry.mouseEventsPerSec)} ev/s · Stick: ${formatMetric(telemetry.stickX, 2)} / ${formatMetric(telemetry.stickY, 2)}`;
+    this.telemetrySummary.textContent = summary;
+    this.telemetrySummary.title = summary;
+
     setText('mode', telemetry.mode);
     setTone('mode', 'good', telemetry.mode === 'aim-engine');
 
-    setText(
-      'pointerLocked',
-      telemetry.pointerLocked ? 'Locked' : 'Unlocked',
-    );
+    setText('pointerLocked', lockLabel);
     setTone('pointerLocked', 'good', telemetry.pointerLocked);
 
     setText('lockError', telemetry.lockError ? telemetry.lockError : 'None');
@@ -922,12 +1195,34 @@ export class SettingsPanel {
         field.readout.textContent = field.definition.format(value);
         if (key === 'hudOpacity') {
           this.host.updateProfile({ hudOpacity: value });
-        } else {
-          const profile = this.host.getProfile();
-          this.host.updateProfile({
-            aim: { ...profile.aim, [key]: value },
-          });
+          return;
         }
+        const profile = this.host.getProfile();
+        if (key === 'turnSpeed') {
+          const currentX = profile.aim.sensitivityX;
+          const currentY = profile.aim.sensitivityY;
+          const ratio =
+            currentX > 0 &&
+            Number.isFinite(currentX) &&
+            Number.isFinite(currentY)
+              ? currentY / currentX
+              : DEFAULT_SENSITIVITY_RATIO;
+          const nextY = Math.min(
+            PROFILE_LIMITS.sensitivity.max,
+            Math.max(PROFILE_LIMITS.sensitivity.min, value * ratio),
+          );
+          this.host.updateProfile({
+            aim: {
+              ...profile.aim,
+              sensitivityX: value,
+              sensitivityY: nextY,
+            },
+          });
+          return;
+        }
+        this.host.updateProfile({
+          aim: { ...profile.aim, [key]: value },
+        });
       });
     }
 

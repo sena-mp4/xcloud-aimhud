@@ -15,7 +15,11 @@ const banner = `// ==UserScript==
 // @namespace    xcloud-aimhud
 // @version      ${pkg.version}
 // @description  BlueStacks-style Xbox key HUD and calibratable mouse aim engine for Xbox Cloud Gaming
+// @match        https://www.xbox.com/pt-BR/play
+// @match        https://www.xbox.com/pt-BR/play/*
+// @match        https://www.xbox.com/*/play
 // @match        https://www.xbox.com/*/play/*
+// @match        https://xbox.com/play
 // @match        https://xbox.com/play/*
 // @grant        none
 // @run-at       document-start

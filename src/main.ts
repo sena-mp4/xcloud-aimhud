@@ -3,6 +3,7 @@ import {
   type GamepadBridge,
 } from './core/gamepad-bridge';
 import {
+  applyAimPreset as applyAimPresetToProfile,
   createDefaultProfile,
   createFpsWasdPreset,
   deleteProfile as removeProfileFromStore,
@@ -17,7 +18,7 @@ import {
   upsertProfile,
   type ProfileStore,
 } from './core/profile-store';
-import type { AimTelemetry, GameProfile } from './core/types';
+import type { AimPresetId, AimTelemetry, GameProfile } from './core/types';
 import { HudOverlay } from './hud/overlay';
 import { SettingsPanel, type SettingsPanelHost } from './hud/settings-panel';
 
@@ -170,6 +171,10 @@ function boot(): void {
           ? { ...preset.moveBindings }
           : { up: '', down: '', left: '', right: '' },
       });
+    },
+    applyAimPreset: (presetId: AimPresetId) => {
+      const nextProfile = applyAimPresetToProfile(activeProfile, presetId);
+      commitStore(upsertProfile(store, nextProfile));
     },
     selectProfile: (profileId) => {
       commitStore(setActiveProfile(store, profileId));

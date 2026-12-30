@@ -1,7 +1,8 @@
 import {
-  DEFAULT_AIM_CONFIG,
   XBOX_BUTTONS,
   type AimConfig,
+  type AimPreset,
+  type AimPresetId,
   type EngineMode,
   type GameProfile,
   type KeyBadgeMapping,
@@ -34,8 +35,19 @@ export const PROFILE_LIMITS = {
   hudOpacity: { min: 0, max: 1 },
 } as const;
 
-const DEFAULT_SMOOTHING = 0.25;
-const DEFAULT_HOLD_MS = 24;
+const BASELINE_AIM_CONFIG: AimConfig = {
+  sensitivityX: 1.8,
+  sensitivityY: 1.6,
+  adsMultiplier: 0.6,
+  antiDeadzone: 0.22,
+  noiseGate: 0.2,
+  responseCurve: 1.0,
+  maxDelta: 18,
+  smoothing: 0.1,
+  holdMs: 32,
+  disableUnadjustedMovement: true,
+};
+
 const EMPTY_MOVE_BINDINGS: MoveBindings = {
   up: '',
   down: '',
@@ -88,6 +100,92 @@ const FPS_WASD_MOVE_BINDINGS: MoveBindings = {
   left: 'KeyA',
   right: 'KeyD',
 };
+
+function presetAim(
+  overrides: Partial<Omit<AimConfig, 'disableUnadjustedMovement'>> = {},
+): Omit<AimConfig, 'disableUnadjustedMovement'> {
+  const { disableUnadjustedMovement: _ignored, ...baseline } =
+    BASELINE_AIM_CONFIG;
+  return { ...baseline, ...overrides };
+}
+
+export const AIM_PRESETS: AimPreset[] = [
+  {
+    id: 'fps',
+    label: 'FPS (Fast & Snappy)',
+    description:
+      'Fast turns and quick flicks for shooters. Great when you want responsive 180s and snappy tracking.',
+    aim: presetAim({
+      sensitivityX: 2.2,
+      sensitivityY: 1.9,
+      adsMultiplier: 0.55,
+      antiDeadzone: 0.24,
+      noiseGate: 0.15,
+      responseCurve: 0.95,
+      maxDelta: 14,
+      smoothing: 0.05,
+      holdMs: 28,
+    }),
+  },
+  {
+    id: 'rpg',
+    label: 'RPG / Third-Person (Balanced)',
+    description:
+      'Balanced turning with steady small moves for third-person adventures and role-playing games.',
+    aim: presetAim({
+      sensitivityX: 1.6,
+      sensitivityY: 1.4,
+      adsMultiplier: 0.65,
+      antiDeadzone: 0.2,
+      noiseGate: 0.2,
+      responseCurve: 1.05,
+      maxDelta: 20,
+      smoothing: 0.15,
+      holdMs: 32,
+    }),
+  },
+  {
+    id: 'survival-horror',
+    label: 'Survival Horror (Steady & Heavy)',
+    description:
+      'Slower, heavier and more controlled for careful aiming and tense exploration.',
+    aim: presetAim({
+      sensitivityX: 1.3,
+      sensitivityY: 1.15,
+      adsMultiplier: 0.5,
+      antiDeadzone: 0.18,
+      noiseGate: 0.25,
+      responseCurve: 1.15,
+      maxDelta: 24,
+      smoothing: 0.2,
+      holdMs: 36,
+    }),
+  },
+  {
+    id: 'rts',
+    label: 'RTS / Strategy (Quick Pan)',
+    description:
+      'Quick, wide cursor panning for real-time strategy and top-down management games.',
+    aim: presetAim({
+      sensitivityX: 2.0,
+      sensitivityY: 2.0,
+      adsMultiplier: 0.85,
+      antiDeadzone: 0.2,
+      noiseGate: 0.1,
+      responseCurve: 1.0,
+      maxDelta: 16,
+      smoothing: 0.0,
+      holdMs: 24,
+    }),
+  },
+  {
+    id: 'custom',
+    label: 'Custom (Reset Baseline)',
+    description:
+      'Restores the responsive default aim feel so you can fine-tune every slider yourself.',
+    aim: presetAim(),
+  },
+];
 
 const KEY_LABELS: Record<string, string> = {
   Space: 'Space',
@@ -198,11 +296,7 @@ export function createDefaultProfile(
     id,
     name,
     mode: 'overlay-only',
-    aim: {
-      ...DEFAULT_AIM_CONFIG,
-      holdMs: DEFAULT_HOLD_MS,
-      smoothing: DEFAULT_SMOOTHING,
-    },
+    aim: { ...BASELINE_AIM_CONFIG },
     badges: getDefaultBadges(),
     moveBindings: { ...EMPTY_MOVE_BINDINGS },
     hudVisible: true,
@@ -218,11 +312,7 @@ export function createFpsWasdPreset(
     id,
     name,
     mode: 'overlay-only',
-    aim: {
-      ...DEFAULT_AIM_CONFIG,
-      holdMs: DEFAULT_HOLD_MS,
-      smoothing: DEFAULT_SMOOTHING,
-    },
+    aim: { ...BASELINE_AIM_CONFIG },
     badges: getFpsWasdBadges(),
     moveBindings: { ...FPS_WASD_MOVE_BINDINGS },
     hudVisible: true,
@@ -230,9 +320,29 @@ export function createFpsWasdPreset(
   };
 }
 
+export function applyAimPreset(
+  profile: GameProfile,
+  presetId: AimPresetId,
+): GameProfile {
+  const preset =
+    AIM_PRESETS.find((item) => item.id === presetId) ??
+    AIM_PRESETS[AIM_PRESETS.length - 1];
+  return {
+    ...profile,
+    aim: {
+      ...preset.aim,
+      disableUnadjustedMovement: profile.aim.disableUnadjustedMovement,
+    },
+    badges: profile.badges.map((badge) => ({ ...badge })),
+    moveBindings: profile.moveBindings
+      ? { ...profile.moveBindings }
+      : profile.moveBindings,
+  };
+}
+
 export function sanitizeAimConfig(raw: unknown): AimConfig {
   const source = isRecord(raw) ? raw : {};
-  const fallback = DEFAULT_AIM_CONFIG;
+  const fallback = BASELINE_AIM_CONFIG;
 
   return {
     sensitivityX: clamp(
@@ -275,12 +385,12 @@ export function sanitizeAimConfig(raw: unknown): AimConfig {
         ? source.disableUnadjustedMovement
         : fallback.disableUnadjustedMovement,
     smoothing: clamp(
-      finiteNumber(source.smoothing, fallback.smoothing ?? DEFAULT_SMOOTHING),
+      finiteNumber(source.smoothing, fallback.smoothing ?? 0.1),
       PROFILE_LIMITS.smoothing.min,
       PROFILE_LIMITS.smoothing.max,
     ),
     holdMs: clamp(
-      finiteNumber(source.holdMs, fallback.holdMs ?? DEFAULT_HOLD_MS),
+      finiteNumber(source.holdMs, fallback.holdMs ?? 32),
       PROFILE_LIMITS.holdMs.min,
       PROFILE_LIMITS.holdMs.max,
     ),

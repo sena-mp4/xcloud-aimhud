@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
+  AIM_PRESETS,
+  PROFILE_LIMITS,
   STORAGE_KEY,
+  applyAimPreset,
   createDefaultProfile,
   createFpsWasdPreset,
   createMemoryStorage,
@@ -15,10 +18,24 @@ import {
   type ProfileStore,
 } from '../src/core/profile-store';
 import {
-  DEFAULT_AIM_CONFIG,
   XBOX_BUTTONS,
+  type AimConfig,
+  type AimPresetId,
   type GameProfile,
 } from '../src/core/types';
+
+const BASELINE_AIM: AimConfig = {
+  sensitivityX: 1.8,
+  sensitivityY: 1.6,
+  adsMultiplier: 0.6,
+  antiDeadzone: 0.22,
+  noiseGate: 0.2,
+  responseCurve: 1.0,
+  maxDelta: 18,
+  disableUnadjustedMovement: true,
+  smoothing: 0.1,
+  holdMs: 32,
+};
 
 describe('profile-store defaults', () => {
   it('creates a blank default profile ready for user bindings', () => {
@@ -26,18 +43,7 @@ describe('profile-store defaults', () => {
     expect(profile.id).toBe('default-fps');
     expect(profile.name).toBe('FPS Default');
     expect(profile.mode).toBe('overlay-only');
-    expect(profile.aim).toEqual({
-      sensitivityX: 1,
-      sensitivityY: 1,
-      adsMultiplier: 0.6,
-      antiDeadzone: 0.12,
-      noiseGate: 0.4,
-      responseCurve: 1.25,
-      maxDelta: 45,
-      disableUnadjustedMovement: true,
-      holdMs: 24,
-      smoothing: 0.25,
-    });
+    expect(profile.aim).toEqual(BASELINE_AIM);
     expect(profile.hudVisible).toBe(true);
     expect(profile.hudOpacity).toBe(0.85);
     expect(profile.moveBindings).toEqual({
@@ -70,8 +76,7 @@ describe('profile-store defaults', () => {
       left: 'KeyA',
       right: 'KeyD',
     });
-    expect(preset.aim.holdMs).toBe(24);
-    expect(preset.aim.smoothing).toBe(0.25);
+    expect(preset.aim).toEqual(BASELINE_AIM);
 
     const byButton = new Map(
       preset.badges.map((badge) => [badge.button, badge]),
@@ -113,7 +118,7 @@ describe('profile-store persistence and sanitization', () => {
     );
     const loaded = loadStore(memory);
     expect(loaded.profiles).toHaveLength(1);
-    expect(loaded.profiles[0].aim).toEqual(DEFAULT_AIM_CONFIG);
+    expect(loaded.profiles[0].aim).toEqual(BASELINE_AIM);
   });
 
   it('clamps out-of-range values and repairs malformed fields', () => {
@@ -233,8 +238,8 @@ describe('profile-store persistence and sanitization', () => {
     const profile = loaded.profiles[0];
     expect(profile.aim.sensitivityX).toBe(2);
     expect(profile.aim.sensitivityY).toBe(1.5);
-    expect(profile.aim.smoothing).toBe(0.25);
-    expect(profile.aim.holdMs).toBe(24);
+    expect(profile.aim.smoothing).toBe(0.1);
+    expect(profile.aim.holdMs).toBe(32);
     expect(profile.moveBindings).toEqual({
       up: '',
       down: '',
@@ -340,8 +345,8 @@ describe('profile-store JSON import/export', () => {
     expect(profile.aim.sensitivityX).toBe(10);
     expect(profile.aim.antiDeadzone).toBe(0.9);
     expect(profile.aim.responseCurve).toBe(5);
-    expect(profile.aim.smoothing).toBe(0.25);
-    expect(profile.aim.holdMs).toBe(24);
+    expect(profile.aim.smoothing).toBe(0.1);
+    expect(profile.aim.holdMs).toBe(32);
     expect(profile.moveBindings).toEqual({
       up: '',
       down: '',
@@ -355,5 +360,186 @@ describe('profile-store JSON import/export', () => {
       x: 100,
       y: 0,
     });
+  });
+});
+
+describe('profile-store aim presets', () => {
+  it('exports all five genre presets with plain-English copy and valid ranges', () => {
+    const expectedIds: AimPresetId[] = [
+      'fps',
+      'rpg',
+      'rts',
+      'survival-horror',
+      'custom',
+    ];
+    expect(AIM_PRESETS.map((preset) => preset.id).sort()).toEqual(
+      [...expectedIds].sort(),
+    );
+
+    for (const preset of AIM_PRESETS) {
+      expect(preset.label.trim().length).toBeGreaterThan(0);
+      expect(preset.description.trim().length).toBeGreaterThan(0);
+      const aim = preset.aim;
+      expect(aim.sensitivityX).toBeGreaterThanOrEqual(
+        PROFILE_LIMITS.sensitivity.min,
+      );
+      expect(aim.sensitivityX).toBeLessThanOrEqual(
+        PROFILE_LIMITS.sensitivity.max,
+      );
+      expect(aim.sensitivityY).toBeGreaterThanOrEqual(
+        PROFILE_LIMITS.sensitivity.min,
+      );
+      expect(aim.sensitivityY).toBeLessThanOrEqual(
+        PROFILE_LIMITS.sensitivity.max,
+      );
+      expect(aim.adsMultiplier).toBeGreaterThanOrEqual(
+        PROFILE_LIMITS.adsMultiplier.min,
+      );
+      expect(aim.adsMultiplier).toBeLessThanOrEqual(
+        PROFILE_LIMITS.adsMultiplier.max,
+      );
+      expect(aim.antiDeadzone).toBeGreaterThanOrEqual(
+        PROFILE_LIMITS.antiDeadzone.min,
+      );
+      expect(aim.antiDeadzone).toBeLessThanOrEqual(
+        PROFILE_LIMITS.antiDeadzone.max,
+      );
+      expect(aim.noiseGate).toBeGreaterThanOrEqual(
+        PROFILE_LIMITS.noiseGate.min,
+      );
+      expect(aim.noiseGate).toBeLessThanOrEqual(PROFILE_LIMITS.noiseGate.max);
+      expect(aim.responseCurve).toBeGreaterThanOrEqual(
+        PROFILE_LIMITS.responseCurve.min,
+      );
+      expect(aim.responseCurve).toBeLessThanOrEqual(
+        PROFILE_LIMITS.responseCurve.max,
+      );
+      expect(aim.maxDelta).toBeGreaterThanOrEqual(PROFILE_LIMITS.maxDelta.min);
+      expect(aim.maxDelta).toBeLessThanOrEqual(PROFILE_LIMITS.maxDelta.max);
+      expect(typeof aim.smoothing).toBe('number');
+      expect(typeof aim.holdMs).toBe('number');
+      expect(aim.smoothing as number).toBeGreaterThanOrEqual(
+        PROFILE_LIMITS.smoothing.min,
+      );
+      expect(aim.smoothing as number).toBeLessThanOrEqual(
+        PROFILE_LIMITS.smoothing.max,
+      );
+      expect(aim.holdMs as number).toBeGreaterThanOrEqual(
+        PROFILE_LIMITS.holdMs.min,
+      );
+      expect(aim.holdMs as number).toBeLessThanOrEqual(
+        PROFILE_LIMITS.holdMs.max,
+      );
+      for (const value of Object.values(aim)) {
+        if (typeof value === 'number') expect(Number.isFinite(value)).toBe(true);
+      }
+      expect(aim).not.toHaveProperty('disableUnadjustedMovement');
+    }
+  });
+
+  it('uses the exact expected labels and values for each genre preset', () => {
+    const byId = new Map(AIM_PRESETS.map((preset) => [preset.id, preset]));
+    expect(byId.get('fps')).toMatchObject({
+      label: 'FPS (Fast & Snappy)',
+      aim: {
+        sensitivityX: 2.2,
+        sensitivityY: 1.9,
+        adsMultiplier: 0.55,
+        antiDeadzone: 0.24,
+        noiseGate: 0.15,
+        responseCurve: 0.95,
+        maxDelta: 14,
+        smoothing: 0.05,
+        holdMs: 28,
+      },
+    });
+    expect(byId.get('rpg')).toMatchObject({
+      label: 'RPG / Third-Person (Balanced)',
+      aim: {
+        sensitivityX: 1.6,
+        sensitivityY: 1.4,
+        adsMultiplier: 0.65,
+        antiDeadzone: 0.2,
+        noiseGate: 0.2,
+        responseCurve: 1.05,
+        maxDelta: 20,
+        smoothing: 0.15,
+        holdMs: 32,
+      },
+    });
+    expect(byId.get('survival-horror')).toMatchObject({
+      label: 'Survival Horror (Steady & Heavy)',
+      aim: {
+        sensitivityX: 1.3,
+        sensitivityY: 1.15,
+        adsMultiplier: 0.5,
+        antiDeadzone: 0.18,
+        noiseGate: 0.25,
+        responseCurve: 1.15,
+        maxDelta: 24,
+        smoothing: 0.2,
+        holdMs: 36,
+      },
+    });
+    expect(byId.get('rts')).toMatchObject({
+      label: 'RTS / Strategy (Quick Pan)',
+      aim: {
+        sensitivityX: 2.0,
+        sensitivityY: 2.0,
+        adsMultiplier: 0.85,
+        antiDeadzone: 0.2,
+        noiseGate: 0.1,
+        responseCurve: 1.0,
+        maxDelta: 16,
+        smoothing: 0.0,
+        holdMs: 24,
+      },
+    });
+    const { disableUnadjustedMovement: _ignored, ...baselinePresetAim } =
+      BASELINE_AIM;
+    expect(byId.get('custom')).toMatchObject({
+      label: 'Custom (Reset Baseline)',
+      aim: baselinePresetAim,
+    });
+  });
+
+  it('applyAimPreset updates only aim and preserves keys, profile fields, and the input object', () => {
+    const profile = createFpsWasdPreset('p1', 'My FPS');
+    profile.mode = 'aim-engine';
+    profile.hudVisible = false;
+    profile.hudOpacity = 0.7;
+    profile.aim = { ...profile.aim, disableUnadjustedMovement: false };
+    const before = JSON.parse(JSON.stringify(profile)) as GameProfile;
+
+    const fpsAim = AIM_PRESETS.find((preset) => preset.id === 'fps')
+      ?.aim as Omit<AimConfig, 'disableUnadjustedMovement'>;
+    const result = applyAimPreset(profile, 'fps');
+    expect(result).not.toBe(profile);
+    expect(result.aim).not.toBe(profile.aim);
+    expect(result.aim).toEqual({
+      ...fpsAim,
+      disableUnadjustedMovement: false,
+    });
+    expect(result.id).toBe('p1');
+    expect(result.name).toBe('My FPS');
+    expect(result.mode).toBe('aim-engine');
+    expect(result.hudVisible).toBe(false);
+    expect(result.hudOpacity).toBe(0.7);
+    expect(result.badges).toEqual(before.badges);
+    expect(result.moveBindings).toEqual(before.moveBindings);
+    expect(result.badges).not.toBe(profile.badges);
+    expect(result.moveBindings).not.toBe(profile.moveBindings);
+    expect(profile).toEqual(before);
+
+    const { disableUnadjustedMovement: _ignored, ...baselinePresetAim } =
+      BASELINE_AIM;
+    const custom = applyAimPreset(profile, 'custom');
+    expect(custom.aim).toEqual({
+      ...baselinePresetAim,
+      disableUnadjustedMovement: false,
+    });
+    expect(custom.badges).toEqual(before.badges);
+    expect(custom.moveBindings).toEqual(before.moveBindings);
+    expect(profile).toEqual(before);
   });
 });

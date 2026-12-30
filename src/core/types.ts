@@ -63,6 +63,20 @@ export interface AimConfig {
   holdMs?: number;
 }
 
+export type AimPresetId =
+  | 'fps'
+  | 'rpg'
+  | 'rts'
+  | 'survival-horror'
+  | 'custom';
+
+export type AimPreset = {
+  id: AimPresetId;
+  label: string;
+  description: string;
+  aim: Omit<AimConfig, 'disableUnadjustedMovement'>;
+};
+
 export interface GameProfile {
   id: string;
   name: string;

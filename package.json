@@ -1,6 +1,6 @@
 {
   "name": "xcloud-aimhud",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "BlueStacks-style Xbox key HUD and calibratable mouse aim engine for Xbox Cloud Gaming",
   "private": true,
   "type": "module",

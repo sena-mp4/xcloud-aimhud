@@ -49,7 +49,11 @@ type TelemetryKey =
   | 'rawDxDy'
   | 'stickXy'
   | 'gamepadInjected'
-  | 'unadjustedBlocked';
+  | 'unadjustedBlocked'
+  | 'adsActive'
+  | 'eventSource'
+  | 'peakStick'
+  | 'lastDtMs';
 
 interface SliderDefinition {
   key: SliderKey;
@@ -839,6 +843,10 @@ export class SettingsPanel {
               ${telemetryRowHtml('stickXy', 'Stick X / Y')}
               ${telemetryRowHtml('gamepadInjected', 'Virtual gamepad injected')}
               ${telemetryRowHtml('unadjustedBlocked', 'unadjustedMovement stripped')}
+              ${telemetryRowHtml('adsActive', 'ADS active')}
+              ${telemetryRowHtml('eventSource', 'Event source')}
+              ${telemetryRowHtml('peakStick', 'Peak stick (1s)')}
+              ${telemetryRowHtml('lastDtMs', 'Poll dt (ms)')}
             </dl>
           </div>
         </details>
@@ -1126,6 +1134,16 @@ export class SettingsPanel {
 
     setText('unadjustedBlocked', telemetry.unadjustedBlocked ? 'Yes' : 'No');
     setTone('unadjustedBlocked', 'good', telemetry.unadjustedBlocked);
+
+    const adsActive = telemetry.adsActive === true;
+    setText('adsActive', adsActive ? 'Yes' : 'No');
+    setTone('adsActive', 'good', adsActive);
+
+    setText('eventSource', telemetry.eventSource ?? 'mousemove');
+
+    setText('peakStick', formatMetric(telemetry.peakStick ?? 0, 2));
+
+    setText('lastDtMs', formatMetric(telemetry.lastDtMs ?? 0, 1));
   }
 
   private bindEvents(): void {

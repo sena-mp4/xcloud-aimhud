@@ -56,6 +56,64 @@ export interface VirtualGamepadFrame {
   axes: [number, number, number, number];
   buttons: boolean[];
   isAds: boolean;
+  dtMs: number;
+}
+
+export type AimEventSource = 'pointerrawupdate' | 'mousemove';
+
+export interface PointerMovementEvent {
+  movementX?: number;
+  movementY?: number;
+  getCoalescedEvents?: () => ReadonlyArray<{
+    movementX?: number;
+    movementY?: number;
+  }>;
+}
+
+/**
+ * Extracts one pointer movement delta, preferring summed coalesced events
+ * when the browser provides a non-empty coalesced list.
+ */
+export function extractMovementDelta(event: PointerMovementEvent): {
+  dx: number;
+  dy: number;
+} {
+  let coalesced: ReadonlyArray<{
+    movementX?: number;
+    movementY?: number;
+  }> | null = null;
+  if (typeof event.getCoalescedEvents === 'function') {
+    try {
+      const result = event.getCoalescedEvents();
+      if (Array.isArray(result)) coalesced = result;
+    } catch {
+      coalesced = null;
+    }
+  }
+
+  if (coalesced && coalesced.length > 0) {
+    let dx = 0;
+    let dy = 0;
+    for (const item of coalesced) {
+      if (Number.isFinite(item.movementX)) dx += item.movementX as number;
+      if (Number.isFinite(item.movementY)) dy += item.movementY as number;
+    }
+    return { dx, dy };
+  }
+
+  return {
+    dx: Number.isFinite(event.movementX) ? (event.movementX as number) : 0,
+    dy: Number.isFinite(event.movementY) ? (event.movementY as number) : 0,
+  };
+}
+
+function detectAimEventSource(): AimEventSource {
+  return typeof window !== 'undefined' &&
+    Boolean(window.isSecureContext) &&
+    typeof document !== 'undefined' &&
+    'onpointerrawupdate' in document
+    ? 'pointerrawupdate'
+    : 'mousemove';
 }
 
 const MOUSE_BUTTON_CODES: Record<number, string> = {
@@ -103,6 +161,12 @@ export class VirtualGamepadState {
   private moveBindings: MoveBindings = { ...EMPTY_MOVE_BINDINGS };
   private aimState: AimState = createAimState();
   private lastReadMs: number | null = null;
+  private lastStickXValue = 0;
+  private lastStickYValue = 0;
+  private lastDtMsValue = 0;
+  private lastAdsActiveValue = false;
+  private readonly stickPeakSamples: Array<{ time: number; value: number }> =
+    [];
 
   constructor(
     config: AimConfig = DEFAULT_AIM_CONFIG,
@@ -153,6 +217,11 @@ export class VirtualGamepadState {
     this.mouseDy = 0;
     this.aimState = createAimState();
     this.lastReadMs = null;
+    this.lastStickXValue = 0;
+    this.lastStickYValue = 0;
+    this.lastDtMsValue = 0;
+    this.lastAdsActiveValue = false;
+    this.stickPeakSamples.length = 0;
   }
 
   reset(): void {
@@ -161,11 +230,42 @@ export class VirtualGamepadState {
     this.mouseDy = 0;
     this.aimState = createAimState();
     this.lastReadMs = null;
+    this.lastStickXValue = 0;
+    this.lastStickYValue = 0;
+    this.lastDtMsValue = 0;
+    this.lastAdsActiveValue = false;
+    this.stickPeakSamples.length = 0;
     this.buttons.fill(false);
   }
 
   get isAds(): boolean {
     return this.buttons[XBOX_BUTTON_INDEX.LT] === true;
+  }
+
+  get lastStickX(): number {
+    return this.lastStickXValue;
+  }
+
+  get lastStickY(): number {
+    return this.lastStickYValue;
+  }
+
+  get lastDtMs(): number {
+    return this.lastDtMsValue;
+  }
+
+  get lastAdsActive(): boolean {
+    return this.lastAdsActiveValue;
+  }
+
+  getPeakStick(now: number = nowMs()): number {
+    const timestamp = Number.isFinite(now) ? now : nowMs();
+    this.prunePeakSamples(timestamp);
+    let peak = 0;
+    for (const sample of this.stickPeakSamples) {
+      if (sample.value > peak) peak = sample.value;
+    }
+    return Math.min(1, Math.max(0, peak));
   }
 
   readFrame(nowMsValue: number = nowMs()): VirtualGamepadFrame {
@@ -187,6 +287,15 @@ export class VirtualGamepadState {
     this.mouseDx = 0;
     this.mouseDy = 0;
     const stick = step.output;
+    this.lastStickXValue = stick.x;
+    this.lastStickYValue = stick.y;
+    this.lastDtMsValue = dtMs;
+    this.lastAdsActiveValue = isAds;
+    this.stickPeakSamples.push({
+      time: now,
+      value: Math.min(1, Math.hypot(stick.x, stick.y)),
+    });
+    this.prunePeakSamples(now);
 
     const isPressed = (code: string): boolean =>
       code !== '' && this.activeCodes.has(code);
@@ -206,7 +315,23 @@ export class VirtualGamepadState {
       axes: [axisX, axisY, stick.x, stick.y],
       buttons: [...this.buttons],
       isAds,
+      dtMs,
     };
+  }
+
+  private prunePeakSamples(now: number): void {
+    while (
+      this.stickPeakSamples.length > 0 &&
+      now - this.stickPeakSamples[0].time > 1000
+    ) {
+      this.stickPeakSamples.shift();
+    }
+    if (this.stickPeakSamples.length > 512) {
+      this.stickPeakSamples.splice(
+        0,
+        this.stickPeakSamples.length - 512,
+      );
+    }
   }
 
   private recomputeButtons(): void {
@@ -491,6 +616,7 @@ function nowMs(): number {
 export function createGamepadBridge(
   callbacks: GamepadBridgeCallbacks,
 ): GamepadBridge {
+  const eventSource: AimEventSource = detectAimEventSource();
   const defaultBindings = createDefaultProfile().badges;
   const getBindings = (): KeyBadgeMapping[] =>
     callbacks.getBindings?.() ?? defaultBindings;
@@ -510,8 +636,6 @@ export function createGamepadBridge(
   let lockError: string | null = null;
   let rawDx = 0;
   let rawDy = 0;
-  let stickX = 0;
-  let stickY = 0;
   let unadjustedBlocked = false;
   const mouseEventTimes: number[] = [];
 
@@ -618,8 +742,6 @@ export function createGamepadBridge(
     virtualAxes[1] = frame.axes[1];
     virtualAxes[2] = frame.axes[2];
     virtualAxes[3] = frame.axes[3];
-    stickX = frame.axes[2];
-    stickY = frame.axes[3];
     for (let index = 0; index < virtualButtons.length; index += 1) {
       const pressed = frame.buttons[index] === true;
       const button = virtualButtons[index];
@@ -768,13 +890,14 @@ export function createGamepadBridge(
     removeActiveCode(code);
   }
 
-  function onMouseMove(event: MouseEvent): void {
+  function onPointerMove(event: Event): void {
     if (callbacks.getMode() !== 'aim-engine') return;
     if (!isPointerLocked() || isHudEvent(event)) return;
-    rawDx = Number.isFinite(event.movementX) ? event.movementX : 0;
-    rawDy = Number.isFinite(event.movementY) ? event.movementY : 0;
+    const delta = extractMovementDelta(event as unknown as PointerMovementEvent);
+    rawDx = delta.dx;
+    rawDy = delta.dy;
     recordMouseEvent(nowMs());
-    state.addMouseDelta(rawDx, rawDy);
+    state.addMouseDelta(delta.dx, delta.dy);
   }
 
   function onContextMenu(event: MouseEvent): void {
@@ -798,8 +921,6 @@ export function createGamepadBridge(
       lockError = null;
     } else {
       state.clearMouseDelta();
-      stickX = 0;
-      stickY = 0;
     }
     callbacks.onPointerLockChange?.(pointerLocked);
   }
@@ -809,8 +930,6 @@ export function createGamepadBridge(
     lockError =
       'Pointer Lock request failed. Click the game view to focus it, then press F7 to try again.';
     state.clearMouseDelta();
-    stickX = 0;
-    stickY = 0;
     callbacks.onPointerLockChange?.(false);
   }
 
@@ -822,10 +941,14 @@ export function createGamepadBridge(
       mouseEventsPerSec: countMouseEventsPerSec(),
       rawDx,
       rawDy,
-      stickX,
-      stickY,
+      stickX: state.lastStickX,
+      stickY: state.lastStickY,
       gamepadInjected: registeredMode === 'aim-engine',
       unadjustedBlocked,
+      adsActive: state.lastAdsActive,
+      eventSource,
+      peakStick: state.getPeakStick(),
+      lastDtMs: state.lastDtMs,
     };
   }
 
@@ -868,8 +991,6 @@ export function createGamepadBridge(
       state.reset();
       pointerLocked = false;
       lockError = null;
-      stickX = 0;
-      stickY = 0;
     }
   }
 
@@ -887,8 +1008,6 @@ export function createGamepadBridge(
     mouseEventTimes.length = 0;
     rawDx = 0;
     rawDy = 0;
-    stickX = 0;
-    stickY = 0;
     emitHighlights(true);
   }
 
@@ -922,7 +1041,7 @@ export function createGamepadBridge(
     window.addEventListener('keyup', onKeyUp, true);
     window.addEventListener('mousedown', onMouseDown, true);
     window.addEventListener('mouseup', onMouseUp, true);
-    window.addEventListener('mousemove', onMouseMove, true);
+    window.addEventListener(eventSource, onPointerMove, true);
     window.addEventListener('contextmenu', onContextMenu, true);
     window.addEventListener('click', onDocumentClick, true);
     document.addEventListener('pointerlockchange', onPointerLockChange);
@@ -935,7 +1054,7 @@ export function createGamepadBridge(
     window.removeEventListener('keyup', onKeyUp, true);
     window.removeEventListener('mousedown', onMouseDown, true);
     window.removeEventListener('mouseup', onMouseUp, true);
-    window.removeEventListener('mousemove', onMouseMove, true);
+    window.removeEventListener(eventSource, onPointerMove, true);
     window.removeEventListener('contextmenu', onContextMenu, true);
     window.removeEventListener('click', onDocumentClick, true);
     document.removeEventListener('pointerlockchange', onPointerLockChange);

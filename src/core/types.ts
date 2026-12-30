@@ -36,6 +36,10 @@ export interface AimTelemetry {
   stickY: number;
   gamepadInjected: boolean;
   unadjustedBlocked: boolean;
+  adsActive?: boolean;
+  eventSource?: 'pointerrawupdate' | 'mousemove';
+  peakStick?: number;
+  lastDtMs?: number;
 }
 
 /**

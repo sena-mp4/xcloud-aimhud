@@ -3,8 +3,7 @@ import type { AimConfig, StickOutput } from './types';
 export interface AimState {
   x: number;
   y: number;
-  remainingHoldMs: number;
-  holdDurationMs: number;
+  idleMs: number;
 }
 
 export interface AimStepResult {
@@ -12,7 +11,11 @@ export interface AimStepResult {
   output: StickOutput;
 }
 
-const DEFAULT_HOLD_MS = 24;
+const REFERENCE_DT_MS = 16.67;
+const MIN_EFFECTIVE_DT_MS = 4;
+const MAX_EFFECTIVE_DT_MS = 50;
+const DECAY_TAIL_MS = 16;
+const DEFAULT_HOLD_MS = 32;
 const DEFAULT_SMOOTHING = 0;
 
 function clamp(value: number, min: number, max: number): number {
@@ -23,12 +26,18 @@ function finiteOr(value: number, fallback: number): number {
   return Number.isFinite(value) ? value : fallback;
 }
 
+function cleanStickValue(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  const clamped = clamp(value, -1, 1);
+  return clamped === 0 ? 0 : clamped;
+}
+
 function zeroOutput(): StickOutput {
   return { x: 0, y: 0 };
 }
 
 function zeroState(): AimState {
-  return { x: 0, y: 0, remainingHoldMs: 0, holdDurationMs: 0 };
+  return { x: 0, y: 0, idleMs: 0 };
 }
 
 /**
@@ -90,11 +99,13 @@ export function createAimState(): AimState {
 }
 
 /**
- * Pure temporal aim step with EMA smoothing and a short hold/decay window.
+ * Pure temporal aim step with EMA smoothing, frame-rate normalization,
+ * plateau hold, and a short linear tail decay.
  *
- * Non-zero mouse input produces a target vector via computeStickVector and
- * blends it with the previously held output. Zero-delta polls between mouse
- * events keep a linearly decaying stick output until the hold window expires.
+ * Input deltas are normalized to a 60 Hz (16.67 ms) reference frame using the
+ * poll interval clamped to [4, 50] ms. Between mouse updates the held stick
+ * vector stays at 100% for holdMs, then decays linearly over 16 ms before
+ * returning to a zeroed state.
  */
 export function stepAimState(
   state: AimState,
@@ -106,7 +117,7 @@ export function stepAimState(
 ): AimStepResult {
   const safeDx = Number.isFinite(dx) ? dx : 0;
   const safeDy = Number.isFinite(dy) ? dy : 0;
-  const safeDt = Number.isFinite(dtMs) ? Math.max(0, dtMs) : 0;
+  const safeDt = Number.isFinite(dtMs) && dtMs > 0 ? dtMs : 0;
 
   const holdMs = clamp(
     finiteOr(config.holdMs ?? DEFAULT_HOLD_MS, DEFAULT_HOLD_MS),
@@ -119,68 +130,67 @@ export function stepAimState(
     0.95,
   );
 
-  const previousX = clamp(finiteOr(state.x, 0), -1, 1);
-  const previousY = clamp(finiteOr(state.y, 0), -1, 1);
-  const previousRemaining = Math.max(0, finiteOr(state.remainingHoldMs, 0));
-  const previousDuration =
-    state.holdDurationMs > 0 && Number.isFinite(state.holdDurationMs)
-      ? state.holdDurationMs
-      : holdMs;
+  const previousX = cleanStickValue(finiteOr(state.x, 0));
+  const previousY = cleanStickValue(finiteOr(state.y, 0));
+  const previousIdle = Math.max(0, finiteOr(state.idleMs, 0));
 
   if (safeDx !== 0 || safeDy !== 0) {
-    const target = computeStickVector(safeDx, safeDy, config, isAds);
+    const effectiveDt = clamp(
+      safeDt,
+      MIN_EFFECTIVE_DT_MS,
+      MAX_EFFECTIVE_DT_MS,
+    );
+    const scale = safeDt > 0 ? REFERENCE_DT_MS / effectiveDt : 1;
+    const target = computeStickVector(
+      safeDx * scale,
+      safeDy * scale,
+      config,
+      isAds,
+    );
     if (target.x !== 0 || target.y !== 0) {
       const alpha = 1 - smoothing;
-      const nextX = clamp(
+      const nextX = cleanStickValue(
         previousX * (1 - alpha) + target.x * alpha,
-        -1,
-        1,
       );
-      const nextY = clamp(
+      const nextY = cleanStickValue(
         previousY * (1 - alpha) + target.y * alpha,
-        -1,
-        1,
       );
       return {
-        state: {
-          x: nextX,
-          y: nextY,
-          remainingHoldMs: holdMs,
-          holdDurationMs: holdMs,
-        },
+        state: { x: nextX, y: nextY, idleMs: 0 },
         output: { x: nextX, y: nextY },
       };
     }
   }
 
-  if (
-    holdMs <= 0 ||
-    previousRemaining <= 0 ||
-    (previousX === 0 && previousY === 0)
-  ) {
+  if (holdMs <= 0) {
+    return { state: zeroState(), output: zeroOutput() };
+  }
+  if (previousX === 0 && previousY === 0) {
     return { state: zeroState(), output: zeroOutput() };
   }
 
-  const remainingHoldMs = Math.max(0, previousRemaining - safeDt);
-  if (remainingHoldMs <= 0) {
+  const idleMs = previousIdle + safeDt;
+  if (idleMs >= holdMs + DECAY_TAIL_MS) {
     return { state: zeroState(), output: zeroOutput() };
+  }
+
+  if (idleMs <= holdMs) {
+    return {
+      state: { x: previousX, y: previousY, idleMs },
+      output: { x: previousX, y: previousY },
+    };
   }
 
   const factor = clamp(
-    remainingHoldMs / Math.max(previousDuration, Number.EPSILON),
+    1 - (idleMs - holdMs) / DECAY_TAIL_MS,
     0,
     1,
   );
   return {
-    state: {
-      x: previousX,
-      y: previousY,
-      remainingHoldMs,
-      holdDurationMs: previousDuration,
-    },
+    state: { x: previousX, y: previousY, idleMs },
     output: {
-      x: clamp(previousX * factor, -1, 1),
-      y: clamp(previousY * factor, -1, 1),
+      x: cleanStickValue(previousX * factor),
+      y: cleanStickValue(previousY * factor),
     },
   };
 }

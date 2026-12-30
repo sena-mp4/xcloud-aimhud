@@ -3,6 +3,7 @@ import {
   VirtualGamepadState,
   XBOX_BUTTON_INDEX,
   createGamepadBridge,
+  extractMovementDelta,
   sanitizePointerLockOptions,
 } from '../src/core/gamepad-bridge';
 import { createFpsWasdPreset } from '../src/core/profile-store';
@@ -99,56 +100,58 @@ describe('VirtualGamepadState mouse aiming', () => {
     const first = state.readFrame(1000);
     expect(first.axes[2]).toBeCloseTo(0.8, 10);
     expect(first.axes[3]).toBe(0);
+    expect(first.dtMs).toBe(0);
 
-    const second = state.readFrame(1016);
+    const second = state.readFrame(1016.67);
     expect(second.axes[2]).toBe(0);
     expect(second.axes[3]).toBe(0);
+    expect(second.dtMs).toBeCloseTo(16.67, 10);
 
     state.addMouseDelta(0.4, 0);
-    expect(state.readFrame(1032).axes[2]).toBeCloseTo(0.4, 10);
+    const third = state.readFrame(1033.34);
+    expect(third.axes[2]).toBeCloseTo(0.4, 10);
   });
 
-  it('holds and decays the right stick across zero-delta reads until holdMs expires', () => {
-    const cfg = linearAimConfig({ holdMs: 24 });
+  it('plateau-holds the right stick through holdMs, then decays over the 16 ms tail to zero', () => {
+    const cfg = linearAimConfig({ holdMs: 32 });
     const state = new VirtualGamepadState(cfg, fpsBindings, wasdMove);
 
     state.addMouseDelta(0.8, 0);
     const first = state.readFrame(1000);
     expect(first.axes[2]).toBeCloseTo(0.8, 10);
 
-    const at8 = state.readFrame(1008);
-    expect(at8.axes[2]).toBeGreaterThan(0);
-    expect(at8.axes[2]).toBeLessThan(first.axes[2]);
-    expect(at8.axes[2]).toBeCloseTo(0.8 * (16 / 24), 10);
+    const at15 = state.readFrame(1015);
+    expect(at15.axes[2]).toBeCloseTo(0.8, 10);
 
-    const at16 = state.readFrame(1016);
-    expect(at16.axes[2]).toBeCloseTo(0.8 * (8 / 24), 10);
+    const at32 = state.readFrame(1032);
+    expect(at32.axes[2]).toBeCloseTo(0.8, 10);
 
-    const at24 = state.readFrame(1024);
-    expect(at24.axes[2]).toBe(0);
-    expect(at24.axes[3]).toBe(0);
+    const at40 = state.readFrame(1040);
+    expect(at40.axes[2]).toBeCloseTo(0.4, 10);
+    expect(at40.axes[3]).toBe(0);
+
+    const at48 = state.readFrame(1048);
+    expect(at48.axes[2]).toBe(0);
+    expect(at48.axes[3]).toBe(0);
   });
 
   it('resets temporal aim state on clear and reset so resumed reads do not spike', () => {
-    const cfg = linearAimConfig({ holdMs: 24 });
+    const cfg = linearAimConfig({ holdMs: 32 });
     const state = new VirtualGamepadState(cfg, fpsBindings, wasdMove);
 
     state.addMouseDelta(0.8, 0);
     expect(state.readFrame(1000).axes[2]).toBeCloseTo(0.8, 10);
 
     state.clearMouseDelta();
-    expect(state.readFrame(50000).axes[2]).toBe(0);
-
     state.addMouseDelta(0.8, 0);
-    expect(state.readFrame(999999).axes[2]).toBeCloseTo(0.8, 10);
+    expect(state.readFrame(50000).axes[2]).toBeCloseTo(0.8, 10);
+    expect(state.readFrame(60000).axes[2]).toBe(0);
 
     state.reset();
-    const zeroWithoutInput = state.readFrame(2000000);
-    expect(zeroWithoutInput.axes[2]).toBe(0);
-    expect(zeroWithoutInput.axes[3]).toBe(0);
-
     state.addMouseDelta(0.8, 0);
-    expect(state.readFrame(3000000).axes[2]).toBeCloseTo(0.8, 10);
+    expect(state.readFrame(2000000).axes[2]).toBeCloseTo(0.8, 10);
+    expect(state.readFrame(2000016.67).axes[2]).toBeCloseTo(0.8, 10);
+    expect(state.readFrame(2000060).axes[2]).toBe(0);
   });
 
   it('ignores non-finite mouse deltas', () => {
@@ -159,7 +162,7 @@ describe('VirtualGamepadState mouse aiming', () => {
     expect(badFrame.axes[3]).toBe(0);
 
     state.addMouseDelta(0, 0.5);
-    const frame = state.readFrame(1016);
+    const frame = state.readFrame(1000);
     expect(Number.isFinite(frame.axes[3])).toBe(true);
     expect(frame.axes[3]).toBeCloseTo(0.5, 10);
   });
@@ -178,6 +181,69 @@ describe('VirtualGamepadState mouse aiming', () => {
     expect(adsFrame.isAds).toBe(true);
     expect(adsFrame.axes[2]).toBeGreaterThan(0);
     expect(adsFrame.axes[2]).toBeCloseTo(hipX * 0.6, 10);
+  });
+});
+
+describe('pointer delta accumulation', () => {
+  it('sums coalesced event deltas and accumulates multiple events until one poll', () => {
+    const state = new VirtualGamepadState(linearAimConfig(), fpsBindings, wasdMove);
+    const events = [
+      {
+        movementX: 99,
+        movementY: 99,
+        getCoalescedEvents: () => [
+          { movementX: 0.1, movementY: 0.05 },
+          { movementX: 0.2, movementY: 0.05 },
+        ],
+      },
+      { movementX: 0.1, movementY: -0.05 },
+      {
+        movementX: 0.1,
+        movementY: 0.05,
+        getCoalescedEvents: () => [],
+      },
+    ];
+
+    for (const event of events) {
+      const delta = extractMovementDelta(event);
+      state.addMouseDelta(delta.dx, delta.dy);
+    }
+
+    const frame = state.readFrame(1000);
+    expect(frame.axes[2]).toBeCloseTo(0.5, 10);
+    expect(frame.axes[3]).toBeCloseTo(0.1, 10);
+    const next = state.readFrame(1016.67);
+    expect(next.axes[2]).toBe(0);
+    expect(next.axes[3]).toBe(0);
+  });
+
+  it('falls back to the event delta when coalesced events are unavailable, empty, or non-finite', () => {
+    expect(
+      extractMovementDelta({ movementX: 4, movementY: -2 }),
+    ).toEqual({ dx: 4, dy: -2 });
+    expect(
+      extractMovementDelta({
+        movementX: 7,
+        movementY: 8,
+        getCoalescedEvents: () => [],
+      }),
+    ).toEqual({ dx: 7, dy: 8 });
+    expect(
+      extractMovementDelta({
+        movementX: 7,
+        movementY: 8,
+        getCoalescedEvents: () => [
+          { movementX: Number.NaN, movementY: 2 },
+          { movementX: 3, movementY: Number.POSITIVE_INFINITY },
+        ],
+      }),
+    ).toEqual({ dx: 3, dy: 2 });
+    expect(
+      extractMovementDelta({
+        movementX: Number.NaN,
+        movementY: Number.NEGATIVE_INFINITY,
+      }),
+    ).toEqual({ dx: 0, dy: 0 });
   });
 });
 
@@ -311,13 +377,21 @@ describe('createGamepadBridge telemetry', () => {
       stickY: 0,
       gamepadInjected: false,
       unadjustedBlocked: false,
+      adsActive: false,
+      eventSource: 'mousemove',
+      peakStick: 0,
+      lastDtMs: 0,
     });
     expect(Object.keys(initial).sort()).toEqual(
       [
+        'adsActive',
+        'eventSource',
         'gamepadInjected',
+        'lastDtMs',
         'lockError',
         'mode',
         'mouseEventsPerSec',
+        'peakStick',
         'pointerLocked',
         'rawDx',
         'rawDy',
@@ -340,6 +414,52 @@ describe('createGamepadBridge telemetry', () => {
     bridge.syncMode();
     expect(bridge.getTelemetry().gamepadInjected).toBe(false);
     expect(bridge.getTelemetry().mode).toBe('overlay-only');
+
+    bridge.destroy();
+  });
+
+  it('populates adsActive, eventSource, peakStick, and lastDtMs from live right-stick state', () => {
+    const aimConfig = linearAimConfig({ holdMs: 32, adsMultiplier: 1 });
+    const bridge = createGamepadBridge({
+      getMode: () => 'aim-engine',
+      getAimConfig: () => aimConfig,
+      getBindings: () => fpsBindings,
+      getMoveBindings: () => wasdMove,
+    });
+    const state = bridge.getState();
+    state.setConfig(aimConfig);
+    state.setMouseButton(2, true);
+
+    const base = performance.now();
+    state.addMouseDelta(1, 0);
+    const first = state.readFrame(base);
+    expect(first.isAds).toBe(true);
+    expect(first.axes[2]).toBeCloseTo(1, 10);
+    expect(first.dtMs).toBe(0);
+
+    state.addMouseDelta(0, 0.2);
+    const second = state.readFrame(base + 16);
+    expect(second.dtMs).toBeCloseTo(16, 10);
+
+    const telemetry = bridge.getTelemetry();
+    expect(telemetry.adsActive).toBe(true);
+    expect(telemetry.eventSource).toBe('mousemove');
+    expect(telemetry.peakStick).toBeCloseTo(1, 5);
+    expect(telemetry.peakStick as number).toBeGreaterThanOrEqual(0);
+    expect(telemetry.peakStick as number).toBeLessThanOrEqual(1);
+    expect(telemetry.lastDtMs).toBeCloseTo(16, 5);
+    expect(telemetry.stickX).toBeCloseTo(0, 10);
+    expect(telemetry.stickY).toBeGreaterThan(0);
+
+    expect(state.getPeakStick(base + 500)).toBeCloseTo(1, 5);
+    expect(state.getPeakStick(base + 1500)).toBe(0);
+
+    state.clearMouseDelta();
+    const cleared = bridge.getTelemetry();
+    expect(cleared.peakStick).toBe(0);
+    expect(cleared.stickX).toBe(0);
+    expect(cleared.stickY).toBe(0);
+    expect(cleared.adsActive).toBe(false);
 
     bridge.destroy();
   });

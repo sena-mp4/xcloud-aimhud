@@ -1,0 +1,793 @@
+import { computeStickVector } from './aim-math';
+import { createDefaultProfile } from './profile-store';
+import {
+  DEFAULT_AIM_CONFIG,
+  HUD_HOST_ID,
+  XBOX_BUTTONS,
+  type AimConfig,
+  type EngineMode,
+  type KeyBadgeMapping,
+  type XboxButton,
+} from './types';
+
+export const XBOX_BUTTON_INDEX: Record<XboxButton, number> = {
+  A: 0,
+  B: 1,
+  X: 2,
+  Y: 3,
+  LB: 4,
+  RB: 5,
+  LT: 6,
+  RT: 7,
+  View: 8,
+  Menu: 9,
+  LS: 10,
+  RS: 11,
+  DpadUp: 12,
+  DpadDown: 13,
+  DpadLeft: 14,
+  DpadRight: 15,
+};
+
+export const VIRTUAL_GAMEPAD_ID =
+  'Xbox 360 Controller (XInput STANDARD GAMEPAD)';
+
+export interface PointerLockRequestOptions {
+  unadjustedMovement?: boolean;
+}
+
+/**
+ * Removes `unadjustedMovement` from Pointer Lock options when the compatibility
+ * fix is enabled, leaving the original options untouched otherwise.
+ */
+export function sanitizePointerLockOptions(
+  options: PointerLockRequestOptions | undefined,
+  disableUnadjusted: boolean,
+): PointerLockRequestOptions | undefined {
+  if (!disableUnadjusted || !options) return options;
+  if (!('unadjustedMovement' in options)) return options;
+  const { unadjustedMovement: _removed, ...rest } = options;
+  return rest;
+}
+
+export interface VirtualGamepadFrame {
+  axes: [number, number, number, number];
+  buttons: boolean[];
+  isAds: boolean;
+}
+
+const MOUSE_BUTTON_CODES: Record<number, string> = {
+  0: 'MouseLeft',
+  1: 'MouseMiddle',
+  2: 'MouseRight',
+};
+
+/**
+ * Pure, DOM-free virtual Xbox controller state.
+ *
+ * WASD drives the left stick, bound keys/mouse buttons drive buttons[0..16],
+ * and accumulated mouse deltas are converted to right-stick axes[2]/axes[3]
+ * on each frame read, then cleared to avoid runaway camera spin.
+ */
+export class VirtualGamepadState {
+  readonly buttons: boolean[] = new Array<boolean>(17).fill(false);
+
+  private readonly activeCodes = new Set<string>();
+  private mouseDx = 0;
+  private mouseDy = 0;
+  private config: AimConfig;
+  private bindings: KeyBadgeMapping[];
+
+  constructor(
+    config: AimConfig = DEFAULT_AIM_CONFIG,
+    bindings: KeyBadgeMapping[] = createDefaultProfile().badges,
+  ) {
+    this.config = config;
+    this.bindings = bindings;
+    this.recomputeButtons();
+  }
+
+  setConfig(config: AimConfig): void {
+    this.config = config;
+  }
+
+  setBindings(bindings: KeyBadgeMapping[]): void {
+    this.bindings = bindings;
+    this.recomputeButtons();
+  }
+
+  setKeyState(code: string, pressed: boolean): void {
+    if (pressed) {
+      this.activeCodes.add(code);
+    } else {
+      this.activeCodes.delete(code);
+    }
+    this.recomputeButtons();
+  }
+
+  setMouseButton(button: number, pressed: boolean): void {
+    const code = MOUSE_BUTTON_CODES[button];
+    if (!code) return;
+    this.setKeyState(code, pressed);
+  }
+
+  addMouseDelta(dx: number, dy: number): void {
+    if (Number.isFinite(dx)) this.mouseDx += dx;
+    if (Number.isFinite(dy)) this.mouseDy += dy;
+  }
+
+  clearMouseDelta(): void {
+    this.mouseDx = 0;
+    this.mouseDy = 0;
+  }
+
+  reset(): void {
+    this.activeCodes.clear();
+    this.mouseDx = 0;
+    this.mouseDy = 0;
+    this.buttons.fill(false);
+  }
+
+  get isAds(): boolean {
+    return this.buttons[XBOX_BUTTON_INDEX.LT] === true;
+  }
+
+  readFrame(): VirtualGamepadFrame {
+    const isAds = this.isAds;
+    const stick = computeStickVector(
+      this.mouseDx,
+      this.mouseDy,
+      this.config,
+      isAds,
+    );
+    this.mouseDx = 0;
+    this.mouseDy = 0;
+
+    const right = this.activeCodes.has('KeyD') ? 1 : 0;
+    const left = this.activeCodes.has('KeyA') ? 1 : 0;
+    const down = this.activeCodes.has('KeyS') ? 1 : 0;
+    const up = this.activeCodes.has('KeyW') ? 1 : 0;
+    let axisX = right - left;
+    let axisY = down - up;
+    const leftMagnitude = Math.hypot(axisX, axisY);
+    if (leftMagnitude > 1) {
+      axisX /= leftMagnitude;
+      axisY /= leftMagnitude;
+    }
+
+    return {
+      axes: [axisX, axisY, stick.x, stick.y],
+      buttons: [...this.buttons],
+      isAds,
+    };
+  }
+
+  private recomputeButtons(): void {
+    const activeButtons = new Set<XboxButton>();
+    for (const binding of this.bindings) {
+      if (this.activeCodes.has(binding.keyCode)) {
+        activeButtons.add(binding.button);
+      }
+    }
+    for (const button of XBOX_BUTTONS) {
+      this.buttons[XBOX_BUTTON_INDEX[button]] = activeButtons.has(button);
+    }
+    this.buttons[16] = false;
+  }
+}
+
+export interface GamepadBridgeCallbacks {
+  getMode: () => EngineMode;
+  getAimConfig: () => AimConfig;
+  getBindings?: () => KeyBadgeMapping[];
+  onActiveKeysChange?: (keys: string[]) => void;
+  onActiveButtonsChange?: (buttons: XboxButton[]) => void;
+  onPointerLockChange?: (locked: boolean) => void;
+}
+
+export interface GamepadBridge {
+  syncMode(): void;
+  refresh(): void;
+  resetInput(): void;
+  requestPointerLock(): Promise<boolean>;
+  exitPointerLock(): void;
+  togglePointerLock(): Promise<boolean>;
+  isPointerLocked(): boolean;
+  getState(): VirtualGamepadState;
+  destroy(): void;
+}
+
+interface BridgeRegistration {
+  mode: EngineMode;
+  getDisableUnadjustedMovement(): boolean;
+  buildGamepadList(real: (Gamepad | null)[]): (Gamepad | null)[];
+}
+
+const activeBridges = new Set<BridgeRegistration>();
+
+function getLatestBridge(): BridgeRegistration | null {
+  let latest: BridgeRegistration | null = null;
+  for (const bridge of activeBridges) latest = bridge;
+  return latest;
+}
+
+function getLatestAimBridge(): BridgeRegistration | null {
+  let latest: BridgeRegistration | null = null;
+  for (const bridge of activeBridges) {
+    if (bridge.mode === 'aim-engine') latest = bridge;
+  }
+  return latest;
+}
+
+type RequestPointerLockFn = (
+  this: Element,
+  options?: PointerLockRequestOptions,
+) => Promise<void> | void;
+
+let pointerLockPatched = false;
+let pointerLockOriginal: RequestPointerLockFn | null = null;
+let savedPointerLockDescriptor: PropertyDescriptor | null = null;
+
+function patchedRequestPointerLock(
+  this: Element,
+  options?: PointerLockRequestOptions,
+): Promise<void> | void {
+  if (!pointerLockOriginal) return undefined;
+  const bridge = getLatestBridge();
+  const disable = bridge ? bridge.getDisableUnadjustedMovement() : false;
+  const sanitized = sanitizePointerLockOptions(options, disable);
+  return pointerLockOriginal.call(this, sanitized);
+}
+
+function installPointerLockPatch(): void {
+  if (pointerLockPatched) return;
+  if (typeof Element === 'undefined' || !Element.prototype) return;
+  const proto = Element.prototype as unknown as {
+    requestPointerLock?: RequestPointerLockFn;
+  };
+  const original = proto.requestPointerLock;
+  if (typeof original !== 'function') return;
+
+  pointerLockOriginal = original;
+  try {
+    const descriptor = Object.getOwnPropertyDescriptor(
+      Element.prototype,
+      'requestPointerLock',
+    );
+    Object.defineProperty(Element.prototype, 'requestPointerLock', {
+      configurable: true,
+      enumerable: descriptor?.enumerable ?? false,
+      writable: true,
+      value: patchedRequestPointerLock,
+    });
+    savedPointerLockDescriptor = descriptor ?? null;
+    pointerLockPatched = true;
+  } catch {
+    try {
+      proto.requestPointerLock = patchedRequestPointerLock;
+      savedPointerLockDescriptor = null;
+      pointerLockPatched = true;
+    } catch {
+      pointerLockOriginal = null;
+    }
+  }
+}
+
+function uninstallPointerLockPatch(): void {
+  if (!pointerLockPatched) return;
+  try {
+    if (savedPointerLockDescriptor) {
+      Object.defineProperty(
+        Element.prototype,
+        'requestPointerLock',
+        savedPointerLockDescriptor,
+      );
+    } else if (typeof Element !== 'undefined' && Element.prototype) {
+      delete (Element.prototype as unknown as Record<string, unknown>)
+        .requestPointerLock;
+    }
+  } catch {
+    // Best-effort restoration only.
+  }
+  pointerLockPatched = false;
+  pointerLockOriginal = null;
+  savedPointerLockDescriptor = null;
+}
+
+type GetGamepadsFn = (this: Navigator) => (Gamepad | null)[];
+
+let getGamepadsPatched = false;
+let getGamepadsOwner: object | null = null;
+let getGamepadsOriginal: GetGamepadsFn | null = null;
+let savedGetGamepadsDescriptor: PropertyDescriptor | null = null;
+
+function patchedGetGamepads(this: Navigator): (Gamepad | null)[] {
+  const real = getGamepadsOriginal ? getGamepadsOriginal.apply(this) : [];
+  const bridge = getLatestAimBridge();
+  if (!bridge) return real ?? [];
+  return bridge.buildGamepadList(real ?? []);
+}
+
+function installGetGamepadsPatch(): void {
+  if (getGamepadsPatched) return;
+  const owner: object | null =
+    typeof Navigator !== 'undefined' && Navigator.prototype
+      ? Navigator.prototype
+      : typeof navigator !== 'undefined'
+        ? (navigator as unknown as object)
+        : null;
+  if (!owner) return;
+
+  const descriptor = Object.getOwnPropertyDescriptor(owner, 'getGamepads');
+  const candidate =
+    descriptor && typeof descriptor.value === 'function'
+      ? (descriptor.value as GetGamepadsFn)
+      : typeof navigator !== 'undefined' &&
+          typeof navigator.getGamepads === 'function'
+        ? (navigator.getGamepads as GetGamepadsFn).bind(navigator)
+        : null;
+  const fallback: GetGamepadsFn = () => [];
+
+  getGamepadsOriginal = candidate ?? fallback;
+  try {
+    Object.defineProperty(owner, 'getGamepads', {
+      configurable: true,
+      enumerable: descriptor?.enumerable ?? false,
+      writable: true,
+      value: patchedGetGamepads,
+    });
+    getGamepadsOwner = owner;
+    savedGetGamepadsDescriptor = descriptor ?? null;
+    getGamepadsPatched = true;
+  } catch {
+    try {
+      (owner as { getGamepads?: GetGamepadsFn }).getGamepads =
+        patchedGetGamepads;
+      getGamepadsOwner = owner;
+      savedGetGamepadsDescriptor = null;
+      getGamepadsPatched = true;
+    } catch {
+      getGamepadsOriginal = null;
+    }
+  }
+}
+
+function uninstallGetGamepadsPatch(): void {
+  if (!getGamepadsPatched) return;
+  try {
+    if (getGamepadsOwner) {
+      if (savedGetGamepadsDescriptor) {
+        Object.defineProperty(
+          getGamepadsOwner,
+          'getGamepads',
+          savedGetGamepadsDescriptor,
+        );
+      } else {
+        delete (getGamepadsOwner as Record<string, unknown>).getGamepads;
+      }
+    }
+  } catch {
+    // Best-effort restoration only.
+  }
+  getGamepadsPatched = false;
+  getGamepadsOwner = null;
+  getGamepadsOriginal = null;
+  savedGetGamepadsDescriptor = null;
+}
+
+function refreshGetGamepadsPatch(): void {
+  let hasAimBridge = false;
+  for (const bridge of activeBridges) {
+    if (bridge.mode === 'aim-engine') {
+      hasAimBridge = true;
+      break;
+    }
+  }
+  if (hasAimBridge) {
+    installGetGamepadsPatch();
+  } else {
+    uninstallGetGamepadsPatch();
+  }
+}
+
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (typeof Element === 'undefined' || !(target instanceof Element)) {
+    return false;
+  }
+  const element = target as HTMLElement;
+  if (element.isContentEditable) return true;
+  const tag = element.tagName;
+  if (tag === 'TEXTAREA') return true;
+  if (tag === 'INPUT') {
+    const type = (element as HTMLInputElement).type.toLowerCase();
+    return ![
+      'button',
+      'checkbox',
+      'radio',
+      'range',
+      'submit',
+      'reset',
+      'color',
+      'file',
+      'image',
+    ].includes(type);
+  }
+  return false;
+}
+
+function isHudEvent(event: Event): boolean {
+  if (typeof event.composedPath !== 'function') return false;
+  return event.composedPath().some(
+    (node) =>
+      typeof Element !== 'undefined' &&
+      node instanceof Element &&
+      node.id === HUD_HOST_ID,
+  );
+}
+
+function nowMs(): number {
+  return typeof performance !== 'undefined' &&
+    typeof performance.now === 'function'
+    ? performance.now()
+    : Date.now();
+}
+
+export function createGamepadBridge(
+  callbacks: GamepadBridgeCallbacks,
+): GamepadBridge {
+  const defaultBindings = createDefaultProfile().badges;
+  const getBindings = (): KeyBadgeMapping[] =>
+    callbacks.getBindings?.() ?? defaultBindings;
+  const state = new VirtualGamepadState(callbacks.getAimConfig(), getBindings());
+  const activeKeys = new Set<string>();
+  let lastKeysSignature: string | null = null;
+  let lastButtonsSignature: string | null = null;
+  let registeredMode: EngineMode | null = null;
+  let destroyed = false;
+
+  const virtualAxes: [number, number, number, number] = [0, 0, 0, 0];
+  const virtualButtons = Array.from({ length: 17 }, () => ({
+    pressed: false,
+    touched: false,
+    value: 0,
+  }));
+  const virtualGamepad = {
+    id: VIRTUAL_GAMEPAD_ID,
+    index: 0,
+    connected: true,
+    mapping: 'standard',
+    timestamp: 0,
+    axes: virtualAxes,
+    buttons: virtualButtons,
+  };
+  const virtualGamepadValue = virtualGamepad as unknown as Gamepad;
+
+  function dispatchGamepadEvent(
+    type: 'gamepadconnected' | 'gamepaddisconnected',
+  ): void {
+    if (typeof window === 'undefined') return;
+    try {
+      const event = new Event(type);
+      Object.defineProperty(event, 'gamepad', {
+        configurable: true,
+        enumerable: true,
+        value: virtualGamepadValue,
+      });
+      window.dispatchEvent(event);
+    } catch {
+      // Synthetic Gamepad events are best-effort.
+    }
+  }
+
+  function emitHighlights(force = false): void {
+    if (destroyed && !force) return;
+
+    const keys = Array.from(activeKeys).sort();
+    const keySignature = keys.join('|');
+    if (force || keySignature !== lastKeysSignature) {
+      lastKeysSignature = keySignature;
+      callbacks.onActiveKeysChange?.(keys);
+    }
+
+    const bindings = getBindings();
+    const activeButtons = new Set<XboxButton>();
+    for (const binding of bindings) {
+      if (activeKeys.has(binding.keyCode)) activeButtons.add(binding.button);
+    }
+    const buttons = XBOX_BUTTONS.filter((button) =>
+      activeButtons.has(button),
+    );
+    const buttonSignature = buttons.join('|');
+    if (force || buttonSignature !== lastButtonsSignature) {
+      lastButtonsSignature = buttonSignature;
+      callbacks.onActiveButtonsChange?.(buttons);
+    }
+  }
+
+  function addActiveCode(code: string): void {
+    if (activeKeys.has(code)) return;
+    activeKeys.add(code);
+    emitHighlights();
+  }
+
+  function removeActiveCode(code: string): void {
+    if (!activeKeys.delete(code)) return;
+    emitHighlights();
+  }
+
+  function updateGamepadFrame(): Gamepad {
+    state.setConfig(callbacks.getAimConfig());
+    state.setBindings(getBindings());
+    const frame = state.readFrame();
+    virtualAxes[0] = frame.axes[0];
+    virtualAxes[1] = frame.axes[1];
+    virtualAxes[2] = frame.axes[2];
+    virtualAxes[3] = frame.axes[3];
+    for (let index = 0; index < virtualButtons.length; index += 1) {
+      const pressed = frame.buttons[index] === true;
+      const button = virtualButtons[index];
+      button.pressed = pressed;
+      button.touched = pressed;
+      button.value = pressed ? 1 : 0;
+    }
+    virtualGamepad.timestamp = nowMs();
+    return virtualGamepadValue;
+  }
+
+  function buildGamepadList(real: (Gamepad | null)[]): (Gamepad | null)[] {
+    const virtual = updateGamepadFrame();
+    const realPads = real.filter(
+      (pad): pad is Gamepad => pad !== null && pad !== undefined,
+    );
+    return [virtual, ...realPads];
+  }
+
+  function isPointerLocked(): boolean {
+    return (
+      typeof document !== 'undefined' && document.pointerLockElement !== null
+    );
+  }
+
+  function exitPointerLock(): void {
+    if (typeof document === 'undefined') return;
+    if (typeof document.exitPointerLock !== 'function') return;
+    if (!document.pointerLockElement) return;
+    try {
+      document.exitPointerLock();
+    } catch {
+      // Ignore exit failures.
+    }
+  }
+
+  function requestPointerLock(): Promise<boolean> {
+    if (callbacks.getMode() !== 'aim-engine' || typeof document === 'undefined') {
+      return Promise.resolve(false);
+    }
+    const target = (document.querySelector('video') ??
+      document.querySelector('canvas') ??
+      document.documentElement) as HTMLElement | null;
+    if (!target || typeof target.requestPointerLock !== 'function') {
+      return Promise.resolve(false);
+    }
+    try {
+      const result = target.requestPointerLock() as unknown;
+      if (
+        result &&
+        typeof (result as PromiseLike<void>).then === 'function'
+      ) {
+        return Promise.resolve(result as PromiseLike<void>).then(
+          () => true,
+          () => false,
+        );
+      }
+      return Promise.resolve(true);
+    } catch {
+      return Promise.resolve(false);
+    }
+  }
+
+  function togglePointerLock(): Promise<boolean> {
+    if (isPointerLocked()) {
+      exitPointerLock();
+      return Promise.resolve(false);
+    }
+    return requestPointerLock();
+  }
+
+  function onKeyDown(event: KeyboardEvent): void {
+    if (isHudEvent(event) || isEditableTarget(event.target)) return;
+    if (event.repeat) return;
+    const mode = callbacks.getMode();
+    const code = event.code;
+    const bindings = getBindings();
+    const isBound = bindings.some((binding) => binding.keyCode === code);
+
+    if (
+      mode === 'aim-engine' &&
+      isBound &&
+      code !== 'Escape' &&
+      !event.altKey &&
+      !event.ctrlKey &&
+      !event.metaKey
+    ) {
+      event.preventDefault();
+    }
+
+    if (mode === 'aim-engine') {
+      state.setConfig(callbacks.getAimConfig());
+      state.setBindings(bindings);
+      state.setKeyState(code, true);
+    }
+    addActiveCode(code);
+  }
+
+  function onKeyUp(event: KeyboardEvent): void {
+    if (callbacks.getMode() === 'aim-engine') {
+      state.setKeyState(event.code, false);
+    }
+    removeActiveCode(event.code);
+  }
+
+  function onMouseDown(event: MouseEvent): void {
+    if (isHudEvent(event) || isEditableTarget(event.target)) return;
+    const code = MOUSE_BUTTON_CODES[event.button];
+    if (!code) return;
+    if (callbacks.getMode() === 'aim-engine') {
+      state.setConfig(callbacks.getAimConfig());
+      state.setBindings(getBindings());
+      state.setMouseButton(event.button, true);
+    }
+    addActiveCode(code);
+  }
+
+  function onMouseUp(event: MouseEvent): void {
+    const code = MOUSE_BUTTON_CODES[event.button];
+    if (!code) return;
+    state.setMouseButton(event.button, false);
+    removeActiveCode(code);
+  }
+
+  function onMouseMove(event: MouseEvent): void {
+    if (callbacks.getMode() !== 'aim-engine') return;
+    if (!isPointerLocked() || isHudEvent(event)) return;
+    state.addMouseDelta(event.movementX, event.movementY);
+  }
+
+  function onContextMenu(event: MouseEvent): void {
+    if (callbacks.getMode() !== 'aim-engine') return;
+    if (isHudEvent(event)) return;
+    event.preventDefault();
+  }
+
+  function onDocumentClick(event: MouseEvent): void {
+    if (callbacks.getMode() !== 'aim-engine') return;
+    if (event.button !== 0 || isHudEvent(event) || isEditableTarget(event.target)) {
+      return;
+    }
+    if (isPointerLocked()) return;
+    void requestPointerLock();
+  }
+
+  function onPointerLockChange(): void {
+    const locked = isPointerLocked();
+    if (!locked) state.clearMouseDelta();
+    callbacks.onPointerLockChange?.(locked);
+  }
+
+  function onPointerLockError(): void {
+    state.clearMouseDelta();
+    callbacks.onPointerLockChange?.(false);
+  }
+
+  const registration: BridgeRegistration = {
+    mode: callbacks.getMode(),
+    getDisableUnadjustedMovement: () =>
+      callbacks.getAimConfig().disableUnadjustedMovement,
+    buildGamepadList,
+  };
+
+  function syncMode(): void {
+    if (destroyed) return;
+    const mode = callbacks.getMode();
+    if (mode === registeredMode) return;
+    const previous = registeredMode;
+    registeredMode = mode;
+    registration.mode = mode;
+    refreshGetGamepadsPatch();
+
+    state.setConfig(callbacks.getAimConfig());
+    state.setBindings(getBindings());
+
+    if (mode === 'aim-engine') {
+      state.reset();
+      for (const code of activeKeys) state.setKeyState(code, true);
+      dispatchGamepadEvent('gamepadconnected');
+    } else {
+      if (previous === 'aim-engine') {
+        exitPointerLock();
+        dispatchGamepadEvent('gamepaddisconnected');
+      }
+      state.reset();
+    }
+  }
+
+  function refresh(): void {
+    if (destroyed) return;
+    state.setConfig(callbacks.getAimConfig());
+    state.setBindings(getBindings());
+    emitHighlights(true);
+  }
+
+  function resetInput(): void {
+    activeKeys.clear();
+    state.reset();
+    emitHighlights(true);
+  }
+
+  function destroy(): void {
+    if (destroyed) return;
+    destroyed = true;
+    if (registeredMode === 'aim-engine') {
+      exitPointerLock();
+      dispatchGamepadEvent('gamepaddisconnected');
+    }
+    activeKeys.clear();
+    state.reset();
+    removeListeners();
+    activeBridges.delete(registration);
+    if (activeBridges.size === 0) {
+      uninstallPointerLockPatch();
+      uninstallGetGamepadsPatch();
+    } else {
+      refreshGetGamepadsPatch();
+    }
+    callbacks.onActiveKeysChange?.([]);
+    callbacks.onActiveButtonsChange?.([]);
+  }
+
+  const canUseDom =
+    typeof window !== 'undefined' && typeof document !== 'undefined';
+
+  function addListeners(): void {
+    if (!canUseDom) return;
+    window.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('keyup', onKeyUp, true);
+    window.addEventListener('mousedown', onMouseDown, true);
+    window.addEventListener('mouseup', onMouseUp, true);
+    window.addEventListener('mousemove', onMouseMove, true);
+    window.addEventListener('contextmenu', onContextMenu, true);
+    window.addEventListener('click', onDocumentClick, true);
+    document.addEventListener('pointerlockchange', onPointerLockChange);
+    document.addEventListener('pointerlockerror', onPointerLockError);
+  }
+
+  function removeListeners(): void {
+    if (!canUseDom) return;
+    window.removeEventListener('keydown', onKeyDown, true);
+    window.removeEventListener('keyup', onKeyUp, true);
+    window.removeEventListener('mousedown', onMouseDown, true);
+    window.removeEventListener('mouseup', onMouseUp, true);
+    window.removeEventListener('mousemove', onMouseMove, true);
+    window.removeEventListener('contextmenu', onContextMenu, true);
+    window.removeEventListener('click', onDocumentClick, true);
+    document.removeEventListener('pointerlockchange', onPointerLockChange);
+    document.removeEventListener('pointerlockerror', onPointerLockError);
+  }
+
+  activeBridges.add(registration);
+  installPointerLockPatch();
+  addListeners();
+  syncMode();
+
+  return {
+    syncMode,
+    refresh,
+    resetInput,
+    requestPointerLock,
+    exitPointerLock,
+    togglePointerLock,
+    isPointerLocked,
+    getState: () => state,
+    destroy,
+  };
+}

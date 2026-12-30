@@ -1,0 +1,498 @@
+import {
+  DEFAULT_AIM_CONFIG,
+  XBOX_BUTTONS,
+  type AimConfig,
+  type EngineMode,
+  type GameProfile,
+  type KeyBadgeMapping,
+  type XboxButton,
+} from './types';
+
+export interface StorageLike {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+}
+
+export interface ProfileStore {
+  version: 1;
+  activeProfileId: string;
+  profiles: GameProfile[];
+}
+
+export const STORAGE_KEY = 'xcloud-aimhud.profile-store.v1';
+
+export const PROFILE_LIMITS = {
+  sensitivity: { min: 0, max: 10 },
+  adsMultiplier: { min: 0, max: 2 },
+  antiDeadzone: { min: 0, max: 0.9 },
+  noiseGate: { min: 0, max: 100 },
+  responseCurve: { min: 0.05, max: 5 },
+  maxDelta: { min: 1, max: 500 },
+  hudOpacity: { min: 0, max: 1 },
+} as const;
+
+const DEFAULT_BADGE_LAYOUT: ReadonlyArray<{
+  button: XboxButton;
+  keyCode: string;
+  x: number;
+  y: number;
+}> = [
+  { button: 'A', keyCode: 'Space', x: 88, y: 82 },
+  { button: 'B', keyCode: 'ControlLeft', x: 94, y: 72 },
+  { button: 'X', keyCode: 'KeyR', x: 82, y: 72 },
+  { button: 'Y', keyCode: 'KeyQ', x: 88, y: 62 },
+  { button: 'LB', keyCode: 'ShiftLeft', x: 7, y: 62 },
+  { button: 'RB', keyCode: 'KeyE', x: 72, y: 62 },
+  { button: 'LT', keyCode: 'MouseRight', x: 7, y: 72 },
+  { button: 'RT', keyCode: 'MouseLeft', x: 72, y: 72 },
+  { button: 'LS', keyCode: 'KeyC', x: 7, y: 82 },
+  { button: 'RS', keyCode: 'KeyF', x: 72, y: 82 },
+  { button: 'View', keyCode: 'Tab', x: 7, y: 91 },
+  { button: 'Menu', keyCode: 'Escape', x: 60, y: 91 },
+  { button: 'DpadUp', keyCode: 'ArrowUp', x: 18, y: 62 },
+  { button: 'DpadDown', keyCode: 'ArrowDown', x: 18, y: 82 },
+  { button: 'DpadLeft', keyCode: 'ArrowLeft', x: 14, y: 72 },
+  { button: 'DpadRight', keyCode: 'ArrowRight', x: 22, y: 72 },
+];
+
+const KEY_LABELS: Record<string, string> = {
+  Space: 'Space',
+  Tab: 'Tab',
+  Enter: 'Enter',
+  Escape: 'Esc',
+  Backspace: 'Backspace',
+  Delete: 'Delete',
+  Insert: 'Insert',
+  Home: 'Home',
+  End: 'End',
+  PageUp: 'Page Up',
+  PageDown: 'Page Down',
+  CapsLock: 'Caps Lock',
+  ShiftLeft: 'Left Shift',
+  ShiftRight: 'Right Shift',
+  ControlLeft: 'Left Ctrl',
+  ControlRight: 'Right Ctrl',
+  AltLeft: 'Left Alt',
+  AltRight: 'Right Alt',
+  MetaLeft: 'Left Meta',
+  MetaRight: 'Right Meta',
+  ArrowUp: 'Up',
+  ArrowDown: 'Down',
+  ArrowLeft: 'Left',
+  ArrowRight: 'Right',
+  Backquote: '`',
+  Minus: '-',
+  Equal: '=',
+  BracketLeft: '[',
+  BracketRight: ']',
+  Backslash: '\\',
+  Semicolon: ';',
+  Quote: "'",
+  Comma: ',',
+  Period: '.',
+  Slash: '/',
+  MouseLeft: 'Left Mouse',
+  MouseRight: 'Right Mouse',
+  MouseMiddle: 'Middle Mouse',
+};
+
+export function labelForKeyCode(code: string): string {
+  const known = KEY_LABELS[code];
+  if (known) return known;
+  if (/^Key[A-Z]$/.test(code)) return code.slice(3);
+  if (/^Digit[0-9]$/.test(code)) return code.slice(5);
+  if (/^Numpad[0-9]$/.test(code)) return `Num ${code.slice(6)}`;
+  if (/^F\d{1,2}$/.test(code)) return code;
+  return code || 'Unbound';
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function finiteNumber(value: unknown, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+}
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, value));
+}
+
+function cleanId(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim().slice(0, 80);
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function cleanName(value: unknown, fallback: string): string {
+  if (typeof value !== 'string') return fallback;
+  const trimmed = value.trim().slice(0, 60);
+  return trimmed.length > 0 ? trimmed : fallback;
+}
+
+export function generateProfileId(): string {
+  return `profile-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+export function getDefaultBadges(): KeyBadgeMapping[] {
+  return DEFAULT_BADGE_LAYOUT.map(({ button, keyCode, x, y }) => ({
+    button,
+    keyCode,
+    label: labelForKeyCode(keyCode),
+    x,
+    y,
+  }));
+}
+
+export function createDefaultProfile(
+  id = 'default-fps',
+  name = 'FPS Default',
+): GameProfile {
+  return {
+    id,
+    name,
+    mode: 'overlay-only',
+    aim: { ...DEFAULT_AIM_CONFIG },
+    badges: getDefaultBadges(),
+    hudVisible: true,
+    hudOpacity: 0.85,
+  };
+}
+
+export function sanitizeAimConfig(raw: unknown): AimConfig {
+  const source = isRecord(raw) ? raw : {};
+  const fallback = DEFAULT_AIM_CONFIG;
+
+  return {
+    sensitivityX: clamp(
+      finiteNumber(source.sensitivityX, fallback.sensitivityX),
+      PROFILE_LIMITS.sensitivity.min,
+      PROFILE_LIMITS.sensitivity.max,
+    ),
+    sensitivityY: clamp(
+      finiteNumber(source.sensitivityY, fallback.sensitivityY),
+      PROFILE_LIMITS.sensitivity.min,
+      PROFILE_LIMITS.sensitivity.max,
+    ),
+    adsMultiplier: clamp(
+      finiteNumber(source.adsMultiplier, fallback.adsMultiplier),
+      PROFILE_LIMITS.adsMultiplier.min,
+      PROFILE_LIMITS.adsMultiplier.max,
+    ),
+    antiDeadzone: clamp(
+      finiteNumber(source.antiDeadzone, fallback.antiDeadzone),
+      PROFILE_LIMITS.antiDeadzone.min,
+      PROFILE_LIMITS.antiDeadzone.max,
+    ),
+    noiseGate: clamp(
+      finiteNumber(source.noiseGate, fallback.noiseGate),
+      PROFILE_LIMITS.noiseGate.min,
+      PROFILE_LIMITS.noiseGate.max,
+    ),
+    responseCurve: clamp(
+      finiteNumber(source.responseCurve, fallback.responseCurve),
+      PROFILE_LIMITS.responseCurve.min,
+      PROFILE_LIMITS.responseCurve.max,
+    ),
+    maxDelta: clamp(
+      finiteNumber(source.maxDelta, fallback.maxDelta),
+      PROFILE_LIMITS.maxDelta.min,
+      PROFILE_LIMITS.maxDelta.max,
+    ),
+    disableUnadjustedMovement:
+      typeof source.disableUnadjustedMovement === 'boolean'
+        ? source.disableUnadjustedMovement
+        : fallback.disableUnadjustedMovement,
+  };
+}
+
+function sanitizeBadges(raw: unknown): KeyBadgeMapping[] {
+  const defaults = getDefaultBadges();
+  const defaultsByButton = new Map<XboxButton, KeyBadgeMapping>(
+    defaults.map((badge) => [badge.button, badge]),
+  );
+  const byButton = new Map<XboxButton, KeyBadgeMapping>();
+
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (!isRecord(item)) continue;
+      const button = item.button;
+      if (
+        typeof button !== 'string' ||
+        !(XBOX_BUTTONS as readonly string[]).includes(button)
+      ) {
+        continue;
+      }
+      const typedButton = button as XboxButton;
+      if (byButton.has(typedButton)) continue;
+      const fallback = defaultsByButton.get(typedButton);
+      if (!fallback) continue;
+
+      const rawKeyCode =
+        typeof item.keyCode === 'string' ? item.keyCode.trim().slice(0, 64) : '';
+      const keyCode = rawKeyCode || fallback.keyCode;
+      const rawLabel =
+        typeof item.label === 'string' ? item.label.trim().slice(0, 40) : '';
+      const label = rawLabel || labelForKeyCode(keyCode);
+
+      byButton.set(typedButton, {
+        button: typedButton,
+        keyCode,
+        label,
+        x: clamp(
+          finiteNumber(item.x, fallback.x),
+          0,
+          100,
+        ),
+        y: clamp(
+          finiteNumber(item.y, fallback.y),
+          0,
+          100,
+        ),
+      });
+    }
+  }
+
+  return XBOX_BUTTONS.map((button) => {
+    const existing = byButton.get(button);
+    if (existing) return existing;
+    const fallback = defaultsByButton.get(button);
+    return fallback
+      ? { ...fallback }
+      : { button, keyCode: '', label: button, x: 50, y: 50 };
+  });
+}
+
+export function sanitizeProfile(
+  raw: unknown,
+  fallbackId = generateProfileId(),
+): GameProfile {
+  const source = isRecord(raw) ? raw : {};
+  const fallback = createDefaultProfile(fallbackId);
+  const id = cleanId(source.id) ?? fallbackId;
+  const name = cleanName(source.name, fallback.name);
+
+  const mode: EngineMode =
+    source.mode === 'overlay-only' || source.mode === 'aim-engine'
+      ? source.mode
+      : 'overlay-only';
+
+  return {
+    id,
+    name,
+    mode,
+    aim: sanitizeAimConfig(source.aim),
+    badges: sanitizeBadges(source.badges),
+    hudVisible:
+      typeof source.hudVisible === 'boolean'
+        ? source.hudVisible
+        : fallback.hudVisible,
+    hudOpacity: clamp(
+      finiteNumber(source.hudOpacity, fallback.hudOpacity),
+      PROFILE_LIMITS.hudOpacity.min,
+      PROFILE_LIMITS.hudOpacity.max,
+    ),
+  };
+}
+
+export function createDefaultStore(): ProfileStore {
+  const profile = createDefaultProfile();
+  return {
+    version: 1,
+    activeProfileId: profile.id,
+    profiles: [profile],
+  };
+}
+
+export function sanitizeStore(raw: unknown): ProfileStore {
+  const source = isRecord(raw) ? raw : {};
+  const rawProfiles = Array.isArray(source.profiles) ? source.profiles : [];
+  const seen = new Set<string>();
+  const profiles: GameProfile[] = [];
+
+  rawProfiles.forEach((item, index) => {
+    const candidate = sanitizeProfile(
+      item,
+      index === 0 ? 'default-fps' : `profile-${index + 1}`,
+    );
+    let id = candidate.id;
+    let suffix = 2;
+    while (seen.has(id)) {
+      id = `${candidate.id}-${suffix}`;
+      suffix += 1;
+    }
+    candidate.id = id;
+    seen.add(id);
+    profiles.push(candidate);
+  });
+
+  if (profiles.length === 0) {
+    return createDefaultStore();
+  }
+
+  const requestedActive =
+    typeof source.activeProfileId === 'string'
+      ? source.activeProfileId
+      : '';
+  const activeProfileId = seen.has(requestedActive)
+    ? requestedActive
+    : profiles[0].id;
+
+  return {
+    version: 1,
+    activeProfileId,
+    profiles,
+  };
+}
+
+export function createMemoryStorage(): StorageLike {
+  const map = new Map<string, string>();
+  return {
+    getItem(key: string): string | null {
+      return map.has(key) ? (map.get(key) as string) : null;
+    },
+    setItem(key: string, value: string): void {
+      map.set(key, String(value));
+    },
+  };
+}
+
+let cachedDefaultStorage: StorageLike | null = null;
+
+function resolveStorage(storage?: StorageLike): StorageLike {
+  if (storage) return storage;
+  if (cachedDefaultStorage) return cachedDefaultStorage;
+
+  if (typeof window !== 'undefined') {
+    try {
+      const local = window.localStorage;
+      if (
+        local &&
+        typeof local.getItem === 'function' &&
+        typeof local.setItem === 'function'
+      ) {
+        const probe = '__xcloud_aimhud_probe__';
+        local.setItem(probe, '1');
+        try {
+          local.removeItem(probe);
+        } catch {
+          // Ignore cleanup failures on restricted storage implementations.
+        }
+        cachedDefaultStorage = local;
+        return local;
+      }
+    } catch {
+      // Privacy modes or sandboxed frames can throw on localStorage access.
+    }
+  }
+
+  cachedDefaultStorage = createMemoryStorage();
+  return cachedDefaultStorage;
+}
+
+export function loadStore(storage?: StorageLike): ProfileStore {
+  try {
+    const raw = resolveStorage(storage).getItem(STORAGE_KEY);
+    if (!raw) return createDefaultStore();
+    return sanitizeStore(JSON.parse(raw) as unknown);
+  } catch {
+    return createDefaultStore();
+  }
+}
+
+export function saveStore(
+  store: ProfileStore,
+  storage?: StorageLike,
+): ProfileStore {
+  const sanitized = sanitizeStore(store);
+  try {
+    resolveStorage(storage).setItem(STORAGE_KEY, JSON.stringify(sanitized));
+  } catch {
+    // Storage failures must never break live gameplay.
+  }
+  return sanitized;
+}
+
+export function getActiveProfile(store: ProfileStore): GameProfile {
+  const sanitized = sanitizeStore(store);
+  return (
+    sanitized.profiles.find(
+      (profile) => profile.id === sanitized.activeProfileId,
+    ) ?? sanitized.profiles[0]
+  );
+}
+
+export function upsertProfile(
+  store: ProfileStore,
+  profile: GameProfile,
+): ProfileStore {
+  const base = sanitizeStore(store);
+  const source: Record<string, unknown> = isRecord(profile) ? profile : {};
+  const fallbackId = cleanId(source.id) ?? generateProfileId();
+  const clean = sanitizeProfile({ ...source, id: fallbackId }, fallbackId);
+  const existingIndex = base.profiles.findIndex(
+    (item) => item.id === clean.id,
+  );
+
+  const profiles =
+    existingIndex >= 0
+      ? base.profiles.map((item, index) =>
+          index === existingIndex ? clean : item,
+        )
+      : [...base.profiles, clean];
+
+  return {
+    version: 1,
+    activeProfileId: base.activeProfileId,
+    profiles,
+  };
+}
+
+export function deleteProfile(
+  store: ProfileStore,
+  profileId: string,
+): ProfileStore {
+  const base = sanitizeStore(store);
+  const profiles = base.profiles.filter((item) => item.id !== profileId);
+  if (profiles.length === 0) {
+    return createDefaultStore();
+  }
+  const activeProfileId = profiles.some(
+    (item) => item.id === base.activeProfileId,
+  )
+    ? base.activeProfileId
+    : profiles[0].id;
+  return { version: 1, activeProfileId, profiles };
+}
+
+export function setActiveProfile(
+  store: ProfileStore,
+  profileId: string,
+): ProfileStore {
+  const base = sanitizeStore(store);
+  if (!base.profiles.some((item) => item.id === profileId)) {
+    return base;
+  }
+  return { ...base, activeProfileId: profileId };
+}
+
+export function exportProfileJson(profile: GameProfile): string {
+  const source: Record<string, unknown> = isRecord(profile) ? profile : {};
+  const fallbackId = cleanId(source.id) ?? generateProfileId();
+  return JSON.stringify(
+    sanitizeProfile({ ...source, id: fallbackId }, fallbackId),
+    null,
+    2,
+  );
+}
+
+export function importProfileJson(json: string): GameProfile | null {
+  try {
+    const parsed = JSON.parse(json) as unknown;
+    if (!isRecord(parsed)) return null;
+    const fallbackId = cleanId(parsed.id) ?? generateProfileId();
+    return sanitizeProfile({ ...parsed, id: fallbackId }, fallbackId);
+  } catch {
+    return null;
+  }
+}
